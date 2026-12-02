@@ -108,7 +108,7 @@ function saveApiKey(notify = false) {
   }
 }
 $("api-key").oninput = () => saveApiKey();
-$("api-key").onchange = () => saveApiKey(true);
+$("api-key").onchange = () => { saveApiKey(true); loadProfiles(); };
 
 let health = {model: "strata", family: null, images: false, max_context: 0};
 function thinkingForFamily(v, family = health && health.family) {
@@ -148,6 +148,7 @@ async function loadHealth() {
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
     renderEmptyChat();
     syncThinkingUI();
+    loadProfiles();
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     StrataExperts.init({headers, timeStr});
@@ -301,6 +302,100 @@ function modelButton(live) {
   if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
   return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
 }
+let activeProfile = "";
+async function loadProfiles() {
+  const sel = $("model-select");
+  if (!sel) return;
+  try {
+    const r = await fetch("api/profiles", {headers: headers()});
+    if (!r.ok) return;
+    const data = await r.json();
+    const list = (data && data.profiles) || [];
+    activeProfile = (data && data.active) || "";
+    if (list.length < 2) { sel.hidden = true; fitHeader(); return; }
+    sel.innerHTML = "";
+    for (const p of list) {
+      const opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = p.name;
+      opt.title = p.model || p.name;
+      opt.selected = !!p.active;
+      sel.appendChild(opt);
+    }
+    sel.hidden = false;
+    sel.disabled = !!modelOp;
+    fitHeader();
+  } catch (e) {}
+}
+if ($("model-select")) {
+  $("model-select").onchange = async () => {
+    const sel = $("model-select");
+    const target = sel.value;
+    if (!target || target === activeProfile || modelOp) { sel.value = activeProfile; return; }
+    const live = (lastMetrics && lastMetrics.live) || {};
+    if (turnBlocksUnload(live)) {
+      sel.value = activeProfile;
+      toast("warn", tr("model.busy", "Model is busy"), tr("model.stopFirstDot", "Stop the reply, then unload."));
+      return;
+    }
+    if (!confirm(`Switch model to "${target}"? The current model will unload and "${target}" will load.`)) {
+      sel.value = activeProfile;
+      return;
+    }
+    modelOp = "load";
+    sel.disabled = true;
+    modelButton(live);
+    toast("info", "Switching model", `Loading ${target}… this can take a minute.`);
+    try {
+      const r = await fetch("switch-model", {method: "POST", headers: headers(true), body: JSON.stringify({profile: target})});
+      let body = {};
+      try { body = await r.json(); } catch (e) {}
+      if (!r.ok) {
+        const msg = (body.error && body.error.message) || `HTTP ${r.status}`;
+        toast(r.status === 409 ? "warn" : "error", "Switch failed", msg);
+        sel.value = activeProfile;
+        modelOp = null;
+        sel.disabled = false;
+        if (lastMetrics) render(lastMetrics); else modelButton({});
+        return;
+      }
+      if (body.status === "unchanged") {
+        modelOp = null;
+        sel.disabled = false;
+        if (lastMetrics) render(lastMetrics); else modelButton({});
+        return;
+      }
+      // Poll /health until the execv'd server comes back with the new model loaded
+      const deadline = Date.now() + 300000;
+      await new Promise((res) => setTimeout(res, 1500));
+      while (Date.now() < deadline) {
+        try {
+          const hr = await fetch("health");
+          if (hr.ok) {
+            const h = await hr.json();
+            if (h && h.loaded) {
+              health = h;
+              renderEmptyChat();
+              syncThinkingUI();
+              toast("success", "Model switched", `${target} (${h.model}) is ready.`);
+              break;
+            }
+          }
+        } catch (e) {}
+        await new Promise((res) => setTimeout(res, 2000));
+      }
+    } catch (e) {
+      toast("error", "Switch failed", tr("model.noAnswer", "The server did not answer."));
+      sel.value = activeProfile;
+    } finally {
+      modelOp = null;
+      sel.disabled = false;
+      loadProfiles();
+      if (lastMetrics) render(lastMetrics); else modelButton({});
+    }
+  };
+}
+
 $("unload-btn").onclick = async () => {
   if (modelOp) return;
   const live = (lastMetrics && lastMetrics.live) || {};

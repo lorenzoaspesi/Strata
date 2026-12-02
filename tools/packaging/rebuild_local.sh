@@ -531,7 +531,7 @@ echo "==> Running DiskSessionCache, VisionSwap & Monitor test suites in $STRATA_
 (
     cd "$STRATA_REPO/terminal"
     PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
-        "$CONTROL_PY" -B -m unittest serve.test_disk_cache serve.test_vision_swap serve.test_monitor
+        "$CONTROL_PY" -B -m unittest serve.test_disk_cache serve.test_vision_swap serve.test_monitor serve.test_model_switch
 )
 
 if [[ "$RUN_TESTS" -eq 1 ]]; then
