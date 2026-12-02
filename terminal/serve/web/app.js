@@ -303,97 +303,118 @@ function modelButton(live) {
   return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
 }
 let activeProfile = "";
+function setModelMenuOpen(open) {
+  const picker = $("model-picker"), btn = $("model-btn"), menu = $("model-menu");
+  if (!picker || !btn || !menu) return;
+  picker.dataset.open = open ? "true" : "false";
+  btn.setAttribute("aria-expanded", String(open));
+  menu.hidden = !open;
+}
+async function switchToProfile(target) {
+  const btn = $("model-btn"), label = $("model-label");
+  setModelMenuOpen(false);
+  if (!target || target === activeProfile || modelOp) return;
+  const live = (lastMetrics && lastMetrics.live) || {};
+  if (turnBlocksUnload(live)) {
+    toast("warn", tr("model.busy", "Model is busy"), tr("model.stopFirstDot", "Stop the reply, then unload."));
+    return;
+  }
+  if (!confirm(`Switch model to "${target}"? The current model will unload and "${target}" will load.`)) return;
+  modelOp = "load";
+  if (btn) btn.disabled = true;
+  if (label) label.textContent = target;
+  modelButton(live);
+  toast("info", "Switching model", `Loading ${target}… this can take a minute.`);
+  try {
+    const r = await fetch("switch-model", {method: "POST", headers: headers(true), body: JSON.stringify({profile: target})});
+    let body = {};
+    try { body = await r.json(); } catch (e) {}
+    if (!r.ok) {
+      const msg = (body.error && body.error.message) || `HTTP ${r.status}`;
+      toast(r.status === 409 ? "warn" : "error", "Switch failed", msg);
+      if (label) label.textContent = activeProfile;
+      modelOp = null;
+      if (btn) btn.disabled = false;
+      if (lastMetrics) render(lastMetrics); else modelButton({});
+      return;
+    }
+    if (body.status === "unchanged") {
+      modelOp = null;
+      if (btn) btn.disabled = false;
+      if (lastMetrics) render(lastMetrics); else modelButton({});
+      return;
+    }
+    const deadline = Date.now() + 300000;
+    await new Promise((res) => setTimeout(res, 1500));
+    while (Date.now() < deadline) {
+      try {
+        const hr = await fetch("health");
+        if (hr.ok) {
+          const h = await hr.json();
+          if (h && h.loaded) {
+            health = h;
+            renderEmptyChat();
+            syncThinkingUI();
+            toast("success", "Model switched", `${target} (${h.model}) is ready.`);
+            break;
+          }
+        }
+      } catch (e) {}
+      await new Promise((res) => setTimeout(res, 2000));
+    }
+  } catch (e) {
+    toast("error", "Switch failed", tr("model.noAnswer", "The server did not answer."));
+    if (label) label.textContent = activeProfile;
+  } finally {
+    modelOp = null;
+    if (btn) btn.disabled = false;
+    loadProfiles();
+    if (lastMetrics) render(lastMetrics); else modelButton({});
+  }
+}
 async function loadProfiles() {
-  const sel = $("model-select");
-  if (!sel) return;
+  const picker = $("model-picker"), btn = $("model-btn"), label = $("model-label"), menu = $("model-menu");
+  if (!picker || !btn || !label || !menu) return;
   try {
     const r = await fetch("api/profiles", {headers: headers()});
     if (!r.ok) return;
     const data = await r.json();
     const list = (data && data.profiles) || [];
     activeProfile = (data && data.active) || "";
-    if (list.length < 2) { sel.hidden = true; fitHeader(); return; }
-    sel.innerHTML = "";
+    if (list.length < 2) { picker.hidden = true; setModelMenuOpen(false); fitHeader(); return; }
+    label.textContent = activeProfile || list[0].name;
+    menu.innerHTML = "";
     for (const p of list) {
-      const opt = document.createElement("option");
-      opt.value = p.name;
-      opt.textContent = p.name;
+      const opt = document.createElement("button");
+      opt.type = "button";
+      opt.className = "model-picker__opt";
+      opt.setAttribute("role", "option");
+      opt.setAttribute("aria-selected", String(!!p.active));
       opt.title = p.model || p.name;
-      opt.selected = !!p.active;
-      sel.appendChild(opt);
+      const dot = document.createElement("span");
+      dot.className = "model-picker__dot";
+      const txt = document.createElement("span");
+      txt.textContent = p.name;
+      opt.append(dot, txt);
+      opt.onclick = () => switchToProfile(p.name);
+      menu.appendChild(opt);
     }
-    sel.hidden = false;
-    sel.disabled = !!modelOp;
+    picker.hidden = false;
+    btn.disabled = !!modelOp;
     fitHeader();
   } catch (e) {}
 }
-if ($("model-select")) {
-  $("model-select").onchange = async () => {
-    const sel = $("model-select");
-    const target = sel.value;
-    if (!target || target === activeProfile || modelOp) { sel.value = activeProfile; return; }
-    const live = (lastMetrics && lastMetrics.live) || {};
-    if (turnBlocksUnload(live)) {
-      sel.value = activeProfile;
-      toast("warn", tr("model.busy", "Model is busy"), tr("model.stopFirstDot", "Stop the reply, then unload."));
-      return;
-    }
-    if (!confirm(`Switch model to "${target}"? The current model will unload and "${target}" will load.`)) {
-      sel.value = activeProfile;
-      return;
-    }
-    modelOp = "load";
-    sel.disabled = true;
-    modelButton(live);
-    toast("info", "Switching model", `Loading ${target}… this can take a minute.`);
-    try {
-      const r = await fetch("switch-model", {method: "POST", headers: headers(true), body: JSON.stringify({profile: target})});
-      let body = {};
-      try { body = await r.json(); } catch (e) {}
-      if (!r.ok) {
-        const msg = (body.error && body.error.message) || `HTTP ${r.status}`;
-        toast(r.status === 409 ? "warn" : "error", "Switch failed", msg);
-        sel.value = activeProfile;
-        modelOp = null;
-        sel.disabled = false;
-        if (lastMetrics) render(lastMetrics); else modelButton({});
-        return;
-      }
-      if (body.status === "unchanged") {
-        modelOp = null;
-        sel.disabled = false;
-        if (lastMetrics) render(lastMetrics); else modelButton({});
-        return;
-      }
-      // Poll /health until the execv'd server comes back with the new model loaded
-      const deadline = Date.now() + 300000;
-      await new Promise((res) => setTimeout(res, 1500));
-      while (Date.now() < deadline) {
-        try {
-          const hr = await fetch("health");
-          if (hr.ok) {
-            const h = await hr.json();
-            if (h && h.loaded) {
-              health = h;
-              renderEmptyChat();
-              syncThinkingUI();
-              toast("success", "Model switched", `${target} (${h.model}) is ready.`);
-              break;
-            }
-          }
-        } catch (e) {}
-        await new Promise((res) => setTimeout(res, 2000));
-      }
-    } catch (e) {
-      toast("error", "Switch failed", tr("model.noAnswer", "The server did not answer."));
-      sel.value = activeProfile;
-    } finally {
-      modelOp = null;
-      sel.disabled = false;
-      loadProfiles();
-      if (lastMetrics) render(lastMetrics); else modelButton({});
-    }
+if ($("model-btn")) {
+  $("model-btn").onclick = (e) => {
+    e.stopPropagation();
+    const picker = $("model-picker");
+    setModelMenuOpen(picker && picker.dataset.open !== "true");
   };
+  document.addEventListener("click", (e) => {
+    const picker = $("model-picker");
+    if (picker && picker.dataset.open === "true" && !picker.contains(e.target)) setModelMenuOpen(false);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") setModelMenuOpen(false); });
 }
 
 $("unload-btn").onclick = async () => {
