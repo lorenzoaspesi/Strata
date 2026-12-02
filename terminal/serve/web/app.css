@@ -12,6 +12,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .st-header { position: relative; z-index: 2; flex: none; }
 .st-header .st-tabs { margin-left: var(--st-s-4); }
 #unload-btn { flex: none; height: 32px; padding: 0 12px; min-width: 7.75rem; }
+#model-select { flex: none; height: 32px; max-width: 14rem; padding: 0 8px; font-size: var(--st-fs-sm); }
 .st-header--clip #pill-text { display: none; }
 #drawer-close .st-icon { transform: rotate(-90deg); }
 
