@@ -1447,20 +1447,23 @@ class StrataEngine:
         finally:
             ctl.release()
 
-    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None, drain: bool = False) -> dict:
         with self._exclusive_control():
-            return self._vram(reserve_mib, timeout, device)
+            return self._vram(reserve_mib, timeout, device, drain=drain)
 
-    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None, drain: bool = False) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
-        started with.  -> the engine's figures (expert_slots, expert_cache_mib, vram_free_mib, ...); raises ValueError
-        with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
+        started with.  `drain=True` allows temporarily releasing all expert cache segments down to 0 while idle (e.g.
+        for GPU vision wake) before restoring 100% of the cache prior to prefill.  -> the engine's figures; raises
+        ValueError with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         if device is not None and reserve_mib is None:   # per-GPU (#533): a device only makes sense with an explicit reserve.
             raise ValueError("VRAM with a device needs an explicit reserve_mib")
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
+        if drain:
+            cmd += " drain"
         self.proc.stdin.write(cmd + "\n")
         self.proc.stdin.flush()
         deadline = time.time() + timeout
@@ -3365,8 +3368,13 @@ class Vision:
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
-        self.elastic = cfg.get("elastic") is True
+        self.swap_vram = bool(cfg.get("gpu") and cfg.get("swap_vram") is True)
+        self.swap_supported = False
+        self.sleeping = False
+        self._explicit_swap_mib = bool(cfg.get("swap_mib"))
+        self.elastic = (cfg.get("elastic") is True) and not self.swap_vram
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
+        self.swap_mib = int(cfg["swap_mib"]) if self._explicit_swap_mib else self.elastic_mib
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
             try:
@@ -3405,6 +3413,8 @@ class Vision:
         args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
+            if cfg.get("swap_vram") is True:
+                args.append("--swap-vram")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
         limit = Vision.token_limit(cfg)
@@ -3532,6 +3542,12 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.swap_supported = "swap" in words[3:]
+        self.sleeping = self.swap_supported
+        if self.swap_supported:
+            idx = words.index("swap", 3)
+            if idx + 1 < len(words) and words[idx + 1].isdigit() and not self._explicit_swap_mib:
+                self.swap_mib = int(words[idx + 1]) + 256
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3619,9 +3635,54 @@ class Vision:
         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
         self.close()
         self.stopped = True
-        if self.elastic and self.on_cpu:                # the next start tries the card again
+        self.sleeping = False
+        if (self.elastic or self.swap_vram) and self.on_cpu:   # the next start tries the card again
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
+
+    def wake(self) -> float:
+        """Upload stashed host-RAM vision weights back to the GPU before encoding; returns elapsed ms."""
+        if not self.swap_supported or self.on_cpu:
+            return 0.0
+        with self.lock:
+            if not self.sleeping:
+                return 0.0
+            if self.proc is None or self.proc.stdin is None:
+                raise RuntimeError("the picture reader is not running")
+            self.proc.stdin.write("WAKE\n")
+            self.proc.stdin.flush()
+            try:
+                line = self._readline(VISION_ENCODE_S, "the vision encoder did not wake").strip()
+            except RuntimeError:
+                self.stopped = True
+                self.sleeping = False
+                raise
+            if not line.startswith("OK"):
+                msg = line[4:] if line.startswith("ERR ") else (line or "the vision encoder stopped")
+                raise RuntimeError(f"vision encoder wake failed: {msg}")
+            self.sleeping = False
+            parts = line.split()
+            try:
+                return float(parts[1]) if len(parts) > 1 else 0.0
+            except ValueError:
+                return 0.0
+
+    def sleep(self) -> None:
+        """Release GPU weights and work buffers back to free VRAM right after encoding."""
+        if not self.swap_supported or self.on_cpu:
+            return
+        with self.lock:
+            if self.sleeping or self.proc is None or self.proc.stdin is None or self.stopped:
+                return
+            try:
+                self.proc.stdin.write("SLEEP\n")
+                self.proc.stdin.flush()
+                line = self._readline(30.0, "the vision encoder did not sleep").strip()
+                if line.startswith("OK"):
+                    self.sleeping = True
+            except (OSError, ValueError, RuntimeError):
+                self.stopped = True
+                self.sleeping = False
 
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
@@ -4598,6 +4659,7 @@ class Service:
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
+        self.disk_cache = None                        # --disk-cache-path: automatic token-prefix disk session cache
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
@@ -4928,6 +4990,8 @@ class Service:
                         r = session_file(self, action, path, SessionRefused)
                     else:
                         r = self.engine.session_file(action, path)
+                    if action == 'restore' and self.disk_cache is not None:
+                        self.disk_cache.invalidate_live()
                 except SessionRefused as e:
                     body = error(e.status, str(e))
                     body[1]["error"]["kind"] = e.kind
@@ -5128,6 +5192,81 @@ class Service:
         since 0.1.39; 0 refuses the command with its reason).  The Qwen3.6 engine path (src/qwen35/q36_engine.cu) reports no such key and
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
+
+    @contextlib.contextmanager
+    def _vision_swap_scope(self, *, active: bool = True):
+        """Manage per-request VRAM swap (`vision.swap_vram: true`, caller holds `self.fifo`).
+
+        Shrinks the engine's segmented expert cache, wakes `strata-vision` from pinned host RAM, yields so all
+        images of the request are encoded on GPU, then puts `strata-vision` back to sleep and restores 100% of
+        the engine's expert cache BEFORE prefill/decode begins.
+        """
+        v = self.vision
+        if not active or v is None:
+            yield
+            return
+        if not getattr(v, "swap_vram", False):
+            self._vision_up()
+            yield
+            return
+
+        def _shrink_for_vision(mib: int):
+            try:
+                self.engine.vram(mib, drain=True)
+            except TypeError:
+                self.engine.vram(mib)
+
+        shrunk = False
+        wake_ms = 0.0
+        try:
+            if not v.alive():
+                if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                    try:
+                        _shrink_for_vision((self._engine_reserve() or 0) + v.swap_mib)
+                        shrunk = True
+                        time.sleep(0.1)
+                    except ValueError as e:
+                        self.vision_no_shrink = "--vram-elastic" in str(e)
+                try:
+                    v.restart()
+                except Exception as e:
+                    raise EngineDied(f"the image encoder failed to start: {e}") from e
+
+            if getattr(v, "swap_supported", False) and not getattr(v, "on_cpu", False):
+                if not shrunk and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                    try:
+                        _shrink_for_vision((self._engine_reserve() or 0) + v.swap_mib)
+                        shrunk = True
+                    except ValueError as e:
+                        self.vision_no_shrink = "--vram-elastic" in str(e)
+                        if not self.vision_no_shrink_said:
+                            print(f"[strata] images: expert cache could not make swap room ({e})", flush=True)
+                            self.vision_no_shrink_said = True
+                try:
+                    wake_ms = v.wake()
+                except RuntimeError as e:
+                    if shrunk and "GPU memory" in str(e) and hasattr(self.engine, "vram") and self.loaded():
+                        v.swap_mib += 256
+                        _shrink_for_vision((self._engine_reserve() or 0) + v.swap_mib)
+                        if not v.alive():
+                            v.restart()
+                        wake_ms = v.wake()
+                    else:
+                        raise EngineDied(f"the image encoder could not wake: {e}") from e
+            yield
+        finally:
+            if getattr(v, "swap_supported", False) and not getattr(v, "on_cpu", False):
+                v.sleep()
+            if shrunk and hasattr(self.engine, "vram") and self.loaded():
+                try:
+                    out = self.engine.vram(self._engine_reserve())
+                    print(
+                        f"[strata] images: vision weights swapped in ({wake_ms:.0f} ms) and out of VRAM; "
+                        f"expert cache restored ({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB)",
+                        flush=True,
+                    )
+                except ValueError as e:
+                    print(f"[strata] images: expert cache did not grow back ({e})", flush=True)
 
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
@@ -5400,10 +5539,25 @@ class Service:
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
             print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+            restart_shrunk = False
+            if (getattr(self.vision, "swap_vram", False) and self.loaded()
+                    and hasattr(self.engine, "vram") and not self.vision_no_shrink):
+                try:
+                    self.engine.vram((self._engine_reserve() or 0) + self.vision.swap_mib)
+                    restart_shrunk = True
+                    time.sleep(0.1)
+                except ValueError as e:
+                    self.vision_no_shrink = "--vram-elastic" in str(e)
             try:
                 self.vision.restart()
             except Exception as e:
                 raise EngineDied(f"the vision encoder failed to start: {e}") from e
+            finally:
+                if restart_shrunk and self.loaded() and hasattr(self.engine, "vram"):
+                    try:
+                        self.engine.vram(self._engine_reserve())
+                    except ValueError:
+                        pass
             vision_started = True
         if self.loaded():
             return
@@ -5426,6 +5580,9 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
+        dc = getattr(self, "disk_cache", None)
+        if dc is not None and dc.enabled:
+            dc.prune_incompatible(getattr(self.engine, "info", None))
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
@@ -5574,6 +5731,8 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
+            if self.disk_cache is not None:
+                self.disk_cache.on_unload_locked(self)
             self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
@@ -5808,6 +5967,7 @@ class Service:
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "disk_cache": self.disk_cache.metrics_view() if self.disk_cache is not None else None,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
@@ -6004,8 +6164,9 @@ class Service:
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                need_gpu = not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
+                                with self._vision_swap_scope(active=need_gpu):
+                                    self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -6129,13 +6290,13 @@ class Service:
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up()
-                try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
+                need_gpu = not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images))
+                with self._vision_swap_scope(active=need_gpu):
+                    try:
+                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                   else [self.vision.encode(src) for src in images])
+                    finally:
+                        self.last_image_at = time.time()
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -6351,6 +6512,8 @@ class Service:
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
+                if s.get("phase") == "reading the prompt":
+                    s["phase"] = "generating"
             (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
@@ -6534,7 +6697,12 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
-        nf_retried = False                              # #879: the request was sent again after non-finite logits
+        nf_retried, nonfinite = False, False            # #879: the request was sent again after non-finite logits
+        dc_started, dc_ran = False, False
+        dc_skip = isinstance(sampling, dict) and (
+            sampling.get("strata_checkpoint") is False or sampling.get("cache_prompt") is False
+        )
+        prompt, seg = list(ids), []
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
@@ -6633,6 +6801,13 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        if self.disk_cache is not None:
+                            with self.status_lock:
+                                st.update(busy=True, phase="checking disk cache")
+                            if emb or dc_skip:
+                                self.disk_cache.before_multimodal(self)
+                            else:
+                                self.disk_cache.before_generate(self, ids)
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -6676,6 +6851,7 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                        dc_started = True
                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
@@ -7001,6 +7177,7 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                    dc_ran = True
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -7024,6 +7201,18 @@ class Service:
                     finish = "disconnect"
                     raise
                 finally:
+                    if not par and self.disk_cache is not None:
+                        if emb or dc_skip:
+                            if dc_started:
+                                self.disk_cache.invalidate_live()
+                        elif dc_started and not timed_out and not admission_rejected:
+                            _dc_ok = (dc_ran and finish in ("stop", "length") and not nonfinite
+                                      and not cancel.is_set() and self.loaded())
+                            self.disk_cache.after_generate(
+                                self, list(prompt) + list(seg), ok=_dc_ok, prompt_len=len(ids)
+                            )
+                        elif not self.loaded():
+                            self.disk_cache.invalidate_live()
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
@@ -9651,6 +9840,11 @@ def apply_vision_defaults(cfg: dict) -> dict:
     A config that says "vram_elastic" itself, and AMD (no shrinking expert cache on HIP), keep the room in the reserve as before: the reserve
     setup writes for a GPU reader that stays on the card (700 MiB, or none) becomes VISION_RESERVE_MIB; a reserve the person or the app chose
     (any other number) is kept."""
+    vis = cfg.get("vision")
+    if isinstance(vis, dict) and vis.get("gpu") is True and vis.get("swap_vram") is True:
+        if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
+            cfg = {**cfg, "vram_elastic": True}
+        return cfg
     if not vision_on_demand_by_default(cfg):
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}
@@ -9929,6 +10123,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
+    ap.add_argument("--disk-cache-path", default=None, metavar="DIR",
+                    help="automatic disk session cache directory for single-slot /v1/* conversations "
+                         "(also \"disk_cache_path\" in the config; empty disables)")
+    ap.add_argument("--disk-cache-gib", type=float, default=None, metavar="GIB",
+                    help="max disk space in GiB for --disk-cache-path LRU eviction "
+                         "(also \"disk_cache_gib\" in the config; default 64, 0 disables)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -10378,6 +10578,25 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
+    raw_dc_path = a.disk_cache_path if a.disk_cache_path is not None else cfg.get("disk_cache_path")
+    raw_dc_gib = a.disk_cache_gib if a.disk_cache_gib is not None else cfg.get("disk_cache_gib")
+    try:
+        from serve.disk_cache import DiskSessionCache
+        svc.disk_cache = DiskSessionCache.from_config(
+            raw_dc_path, raw_dc_gib,
+            cwd=None if a.disk_cache_path is not None else cfg.get("cwd"),
+            refused_type=SessionRefused,
+        )
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
+    if svc.disk_cache.enabled:
+        if svc.loaded():
+            svc.disk_cache.prune_incompatible(getattr(engine, "info", None))
+        print(f"[strata] disk session cache on: {svc.disk_cache.dir} "
+              f"(budget {svc.disk_cache.budget_bytes / (1 << 30):g} GiB, "
+              f"{len(svc.disk_cache.entries)} saved session(s) indexed)", flush=True)
+    elif "disk_cache_path" in cfg and isinstance(raw_dc_path, str) and not raw_dc_path.strip():
+        print("[strata] disk session cache: off (set \"disk_cache_path\" in the config to enable)", flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
@@ -10545,7 +10764,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        closers = [httpd.shutdown,
+                   (lambda: svc.disk_cache.close(svc)) if svc.disk_cache is not None else None,
+                   getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):
