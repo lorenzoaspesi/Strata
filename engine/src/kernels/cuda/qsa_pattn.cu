@@ -22,8 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-#define STRATA_PATTN_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60 only (not HIP, not Metal)
+#if !defined(__HIPCC__)
+#define STRATA_PATTN_BUILT 1   // CUDA sm_6x prompt attention (enabled on all CUDA builds via STRATA_PATTN_SM60=1)
 #include <cuda_fp16.h>
 #else
 #define STRATA_PATTN_BUILT 0
