@@ -1375,6 +1375,50 @@ __global__ void __launch_bounds__(256) k_ink_doorbell_wait_collect(
     }
 }
 
+// Non-spinning collector used after host-submitted CPU jobs finish in M=1 PCIe+CPU split decode!
+__global__ void __launch_bounds__(256) k_ink_collect_cpu_y(
+    const InkMappedDoorbell* bell,
+    int nj,
+    const float* __restrict__ topk_w,
+    float* __restrict__ y_pair) {
+    const int j = blockIdx.x;
+    if (j >= nj) return;
+    const int tid = threadIdx.x;
+    const int k = bell->slot_k[j];
+    const float rw = topk_w[k];
+    const float4* src = reinterpret_cast<const float4*>(bell->y[k]);
+    float4* dst = reinterpret_cast<float4*>(y_pair + (size_t)k * kInkHidden);
+    for (int i = tid; i < (kInkHidden / 4); i += 256) {
+        const float4 v = __ldcv(src + i);
+        dst[i] = make_float4(v.x * rw, v.y * rw, v.z * rw, v.w * rw);
+    }
+}
+
+// Batched CPU-GPU split staging buffer for M=2..16 (DSpark verify!)
+struct alignas(64) InkBatchCpuBuf {
+    static constexpr int kMaxJobs = 16 * kInkTopK;  // 128
+    int32_t out_slot[kMaxJobs];   // m * kInkTopK + k
+    float   y[kMaxJobs][kInkHidden];
+};
+
+__global__ void __launch_bounds__(256) k_ink_collect_batch_cpu_y(
+    const InkBatchCpuBuf* buf,
+    int nj,
+    const float* __restrict__ topk_w,   // [M * 8]
+    float* __restrict__ y_pair) {       // [M * 8, 2304]
+    const int j = blockIdx.x;
+    if (j >= nj) return;
+    const int tid = threadIdx.x;
+    const int slot = buf->out_slot[j];
+    const float rw = topk_w[slot];
+    const float4* src = reinterpret_cast<const float4*>(buf->y[j]);
+    float4* dst = reinterpret_cast<float4*>(y_pair + (size_t)slot * kInkHidden);
+    for (int i = tid; i < (kInkHidden / 4); i += 256) {
+        const float4 v = __ldcv(src + i);
+        dst[i] = make_float4(v.x * rw, v.y * rw, v.z * rw, v.w * rw);
+    }
+}
+
 // ---- Exact mode, M = 1, inside the CUDA graph: the cold experts of a visit are copied by the card itself from the pinned arena into per-slot staging
 // areas and then computed by the card's own expert kernels, so the bits of a token do not depend on where an expert lives. Three small steps:
 //   plan: for each of the 8 routed experts that is cold (tier 2): remember its table entry, point the entry at the staging slot (tier 0);
@@ -1822,7 +1866,17 @@ struct InkHybridEngine {
     std::vector<int> promo_owner;        // [n_promo_slots] -> expert key or -1
     std::vector<int> key_to_slot;        // [3072] -> slot or -1
     std::vector<uint64_t> orig_host_off; // [3072] original tier-1/2 offset
+    std::vector<float> h_use_cnt;        // [3072] host-side decayed frequency tracker (works in PCIe+DSpark mode!)
+    std::vector<int>   h_miss_keys;      // recent host expert misses for end-of-step promotion
     cudaStream_t promo_st = nullptr;
+    bool promo_pending = false;
+
+    void wait_promo() {
+        if (promo_pending && promo_st) {
+            INK_CK(cudaStreamSynchronize(promo_st));
+            promo_pending = false;
+        }
+    }
 
     // Double-Buffered Prefill Streaming Arena (2 x 16..64 MiB ping-pong VRAM buffers + pinned descriptors!)
     uint8_t* d_pf_stage[2] = {};
@@ -2029,6 +2083,36 @@ struct InkHybridEngine {
     std::thread master_thr;
     int n_threads = 0;
 
+    // PCIe GPU streaming + optional CPU split (STRATA_INK_PCIE_SHARE for M=1; STRATA_INK_DEC_PCIE_SHARE for M=2..16)
+    float pcie_share = 1.0f;
+    int32_t* h_topk_pin = nullptr;
+    float*   h_x_batch_pin = nullptr;
+    InkBatchCpuBuf* h_batch_buf = nullptr;
+    InkBatchCpuBuf* d_batch_buf = nullptr;
+    uint32_t host_ring_seq = 0;
+
+    bool pcie_decode_enabled() const noexcept {
+        return active && !ssd_only && pcie_share > 0.0f && d_pf_stage[0] != nullptr && pf_stage_bytes > 0;
+    }
+
+    uint32_t submit_cpu_jobs_async(int layer, int nj) noexcept {
+        h_bell->layer = layer;
+        h_bell->n_jobs = nj;
+        std::atomic_thread_fence(std::memory_order_release);
+        const uint32_t seq = ++host_ring_seq;
+        const uint32_t tagged = seq | 0x80000000u;
+        h_bell->ring = tagged;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return tagged;
+    }
+
+    void wait_cpu_jobs(uint32_t tagged_seq) noexcept {
+        while (h_bell->ack != tagged_seq) {
+            std::this_thread::yield();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
     void eval_verify_group(int gi) noexcept {
         const auto& grp = verify_groups[gi];
         const int key = cur_layer * n_experts + grp.eid;
@@ -2137,6 +2221,11 @@ struct InkHybridEngine {
 
     void start_workers(int num_threads = 0) {
         if (active) return;
+        if (const char* env = std::getenv("STRATA_INK_PCIE_SHARE")) {
+            char* endp = nullptr;
+            const float v = std::strtof(env, &endp);
+            if (endp != env) pcie_share = std::clamp(v, 0.0f, 1.0f);
+        }
         const int hw = ink_logical_cpus();
         int eff_hw = hw;
 #ifndef _WIN32
@@ -2188,6 +2277,11 @@ struct InkHybridEngine {
         INK_CK(cudaHostAlloc(&h_bell, sizeof(InkMappedDoorbell), cudaHostAllocMapped));
         std::memset(h_bell, 0, sizeof(InkMappedDoorbell));
         INK_CK(cudaHostGetDevicePointer(&d_bell, h_bell, 0));
+        h_topk_pin = halloc_pinned<int32_t>(16 * kInkTopK);
+        h_x_batch_pin = halloc_pinned<float>(16ull * kInkHidden);
+        INK_CK(cudaHostAlloc(&h_batch_buf, sizeof(InkBatchCpuBuf), cudaHostAllocMapped));
+        std::memset(h_batch_buf, 0, sizeof(InkBatchCpuBuf));
+        INK_CK(cudaHostGetDevicePointer(&d_batch_buf, h_batch_buf, 0));
         d_seq     = dalloc<uint32_t>(1);
         d_cur_seq = dalloc<uint32_t>(1);
         INK_CK(cudaMemset(d_seq, 0, 4));
@@ -2410,14 +2504,19 @@ struct InkHybridEngine {
         if (!active) return;
         const size_t align_b = (max_exp_bytes + 255ull) & ~255ull;
         promo_slot_bytes = align_b;
-        // Reserve 2 x 16..64 MiB ping-pong staging buffers for ultra-fast prefill DMA streaming!
-        if (!d_pf_stage[0] && vram_avail > (48ull << 20)) {
-            const size_t max_each = (vram_avail - (16ull << 20)) / 2;
-            pf_stage_bytes = std::min<size_t>(64ull << 20, std::min(max_each, std::max<size_t>(16 * align_b, 32ull << 20)));
+        // On tight 8-12 GB cards (vram_avail <= 256 MiB), use 2 x 8..16 MiB ping-pong buffers (still saturates PCIe 3.0 x16!)
+        // so spare VRAM stays free for the dynamic hot-expert promotion ring or 100% Core residency!
+        if (!d_pf_stage[0] && vram_avail >= 2 * align_b) {
+            const size_t cap_each = (vram_avail <= (48ull << 20))  ? (8ull << 20)
+                                  : (vram_avail <= (256ull << 20)) ? (16ull << 20)
+                                                                   : (64ull << 20);
+            const size_t pad = (vram_avail <= (48ull << 20)) ? 0ull : (16ull << 20);
+            const size_t max_each = (vram_avail - pad) / 2;
+            pf_stage_bytes = std::min<size_t>(cap_each, max_each);
             pf_stage_bytes = std::max(pf_stage_bytes, align_b);
             INK_CK(cudaMalloc(&d_pf_stage[0], pf_stage_bytes));
             INK_CK(cudaMalloc(&d_pf_stage[1], pf_stage_bytes));
-            vram_avail -= 2 * pf_stage_bytes;
+            vram_avail = (vram_avail > 2 * pf_stage_bytes) ? (vram_avail - 2 * pf_stage_bytes) : 0;
         }
         if (d_pf_stage[0] && !sec4_is_pinned && !h_pf_bounce[0]) {
             for (int b = 0; b < 2; ++b) {
@@ -2427,9 +2526,9 @@ struct InkHybridEngine {
                 }
             }
         }
-        // Remaining spare VRAM (> 256 MiB headroom) becomes dynamic decayed-frequency promotion ring!
-        if (!tier_on && vram_avail > (320ull << 20) && align_b > 0) {
-            const size_t ring_bytes = std::min<size_t>(256ull << 20, vram_avail - (256ull << 20));
+        // Remaining spare VRAM (> 32 MiB headroom) becomes dynamic decayed-frequency promotion ring!
+        if (!tier_on && vram_avail > (48ull << 20) && align_b > 0) {
+            const size_t ring_bytes = std::min<size_t>(256ull << 20, vram_avail - (32ull << 20));
             n_promo_slots = (int)(ring_bytes / align_b);
             if (n_promo_slots >= 4) {
                 INK_CK(cudaMalloc(&d_promo_pool, (size_t)n_promo_slots * align_b));
@@ -2441,10 +2540,68 @@ struct InkHybridEngine {
                 }
                 promo_owner.assign(n_promo_slots, -1);
                 key_to_slot.assign(n_layers * n_experts, -1);
+                h_use_cnt.assign(n_layers * n_experts, 0.0f);
             } else {
                 n_promo_slots = 0;
             }
         }
+    }
+
+    // Record a host-expert miss during M<=16 PCIe decode/verify for end-of-step promotion
+    void record_host_miss(int key) {
+        if (n_promo_slots <= 0 || key < 0 || key >= (int)h_use_cnt.size()) return;
+        h_use_cnt[key] += 1.0f;
+        if (h_miss_keys.size() < 64) h_miss_keys.push_back(key);
+    }
+
+    // Host-driven promotion step (runs after M=1 or DSpark verify steps when n_promo_slots > 0; overlaps with next draft!)
+    void step_promote_host(uint8_t* d_sec4, InkExpertDev* const d_experts[24], cudaStream_t main_st) {
+        if (!active || n_promo_slots <= 0 || h_miss_keys.empty()) return;
+        if (main_st) INK_CK(cudaStreamSynchronize(main_st));
+        wait_promo();
+        std::sort(h_miss_keys.begin(), h_miss_keys.end(), [&](int a, int b) { return h_use_cnt[a] > h_use_cnt[b]; });
+        int promoted = 0;
+        for (int key : h_miss_keys) {
+            if (promoted >= 4) break;
+            if (key < 0 || key >= n_layers * n_experts || !host_meta[key].body) continue;
+            if (key_to_slot[key] >= 0) continue;
+            int victim = -1;
+            float vmin = h_use_cnt[key];
+            for (int sl = 0; sl < n_promo_slots; ++sl) {
+                if (promo_owner[sl] < 0) { victim = sl; break; }
+                if (h_use_cnt[promo_owner[sl]] < vmin) { vmin = h_use_cnt[promo_owner[sl]]; victim = sl; }
+            }
+            if (victim < 0) continue;
+            const int old_key = promo_owner[victim];
+            if (old_key >= 0) {
+                key_to_slot[old_key] = -1;
+                InkExpertDev dem{};
+                const auto& om = host_meta[old_key];
+                dem.body_off = orig_host_off[old_key];
+                dem.dn_off   = om.dn_off;
+                dem.gu_code  = om.gu_code;
+                dem.dn_code  = om.dn_code;
+                dem.tier     = 2;
+                INK_CK(cudaMemcpyAsync(&d_experts[old_key / n_experts][old_key % n_experts], &dem, sizeof(dem), cudaMemcpyHostToDevice, promo_st));
+            }
+            const auto& nm = host_meta[key];
+            uint8_t* dst_slot = d_promo_pool + (size_t)victim * promo_slot_bytes;
+            INK_CK(cudaMemcpyAsync(dst_slot, nm.body, nm.body_bytes, cudaMemcpyHostToDevice, promo_st));
+            InkExpertDev pro{};
+            pro.body_off = (uint64_t)((intptr_t)dst_slot - (intptr_t)d_sec4);
+            pro.dn_off   = nm.dn_off;
+            pro.gu_code  = nm.gu_code;
+            pro.dn_code  = nm.dn_code;
+            pro.tier     = 0;
+            INK_CK(cudaMemcpyAsync(&d_experts[key / n_experts][key % n_experts], &pro, sizeof(pro), cudaMemcpyHostToDevice, promo_st));
+            promo_owner[victim] = key;
+            key_to_slot[key] = victim;
+            ++promoted;
+        }
+        h_miss_keys.clear();
+        if (promoted > 0) INK_CK(cudaStreamSynchronize(promo_st));
+        for (float& c : h_use_cnt) c *= 0.96f;
+        (void)main_st;
     }
 
     // Periodic decayed-frequency promotion: avoids per-token cudaStreamSynchronize stalls!
@@ -2908,6 +3065,9 @@ struct InkHybridEngine {
         if (h_copyback_buf) { cudaFreeHost(h_copyback_buf); h_copyback_buf = nullptr; h_copyback_bytes = 0; }
         cold_store.reset();
         if (h_bell) { cudaFreeHost(h_bell); h_bell = nullptr; d_bell = nullptr; }
+        if (h_topk_pin) { cudaFreeHost(h_topk_pin); h_topk_pin = nullptr; }
+        if (h_x_batch_pin) { cudaFreeHost(h_x_batch_pin); h_x_batch_pin = nullptr; }
+        if (h_batch_buf) { cudaFreeHost(h_batch_buf); h_batch_buf = nullptr; d_batch_buf = nullptr; }
         if (h_sec4_pinned) { cudaFreeHost(h_sec4_pinned); h_sec4_pinned = nullptr; h_sec4_bytes = 0; }
         if (h_sec4_pageable) {
 #ifdef _WIN32
@@ -2919,7 +3079,7 @@ struct InkHybridEngine {
             h_sec4_bytes = 0;
         }
         sec4_is_pinned = false;
-        if (promo_st) { cudaStreamDestroy(promo_st); promo_st = nullptr; }
+        if (promo_st) { wait_promo(); cudaStreamDestroy(promo_st); promo_st = nullptr; }
         if (pf_dma_st) { cudaStreamDestroy(pf_dma_st); pf_dma_st = nullptr; }
         for (int b = 0; b < 2; ++b) {
             if (pf_ev_dma[b])  { cudaEventDestroy(pf_ev_dma[b]);  pf_ev_dma[b] = nullptr; }
@@ -2964,7 +3124,8 @@ inline void launch_ink_moe_hybrid(
     int M,
     InkMoeWorkspace& ws,
     float route_scale = kInkRouteScale,
-    bool force_exact_dec = false) {
+    bool force_exact_dec = false,
+    bool run_reduce8 = true) {
     // 1. Exact Top-8 / 128 sigmoid router
     if (M <= 16) {
         if (M == 1)      k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
@@ -2990,7 +3151,7 @@ inline void launch_ink_moe_hybrid(
         k_ink_stage_copy<<<dim3((unsigned)((hyb.stage_slot_bytes + 65535u) / 65536u), kInkTopK), 256, 0, st>>>(hyb.d_stage_state, hyb.h_sec4_pinned, hyb.d_stage, hyb.stage_slot_bytes);
         launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, 1, ws, force_exact_dec, false);
         k_ink_stage_restore<<<1, 32, 0, st>>>(const_cast<InkExpertDev*>(experts), hyb.d_stage_state);
-    } else if (M == 1 && !hyb.exact_mode) {
+    } else if (M == 1 && !hyb.exact_mode && !hyb.pcie_decode_enabled()) {
         // Zero-sync CUDA-Graph-capturable Doorbell: CPU DDR5 computes tier==2 experts IN PARALLEL with GPU tier==0!
         k_ink_doorbell_ring<<<1, 256, 0, st>>>(
             ip, experts, ws.topk_idx, x_f32,
@@ -2999,6 +3160,98 @@ inline void launch_ink_moe_hybrid(
             hyb.d_stat, hyb.d_trace, hyb.d_trace_n, hyb.trace_cap);
         launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, 1, ws, force_exact_dec, false);
         k_ink_doorbell_wait_collect<<<kInkTopK, 256, 0, st>>>(hyb.d_bell, hyb.d_cur_seq, ws.topk_w, ws.y_pair);
+    } else if (M == 1) {
+        // M=1 PCIe GPU Streaming + CPU Parallel Split:
+        // Copy topk_idx (32 B) + x_f32 (9 KiB) to pinned host, split cold host experts across
+        // PCIe DMA -> GPU (pf_dma_st + d_pf_stage[0]) AND CPU AVX2 workers in parallel!
+        INK_CK(cudaMemcpyAsync(hyb.h_topk_pin, ws.topk_idx, (size_t)kInkTopK * 4, cudaMemcpyDeviceToHost, st));
+        INK_CK(cudaMemcpyAsync(const_cast<float*>(hyb.h_bell->x), x_f32, (size_t)kInkHidden * sizeof(float), cudaMemcpyDeviceToHost, st));
+        INK_CK(cudaStreamSynchronize(st));
+
+        int cold_k[kInkTopK], cold_e[kInkTopK];
+        int n_cold = 0;
+        for (int k = 0; k < kInkTopK; ++k) {
+            const int e = hyb.h_topk_pin[k];
+            const int key = ip * kInkExperts + e;
+            if (hyb.host_meta[key].body != nullptr &&
+                (hyb.key_to_slot.empty() || hyb.key_to_slot[key] < 0)) {
+                hyb.record_host_miss(key);
+                ++hyb.stat_misses;
+                cold_k[n_cold] = k;
+                cold_e[n_cold] = e;
+                ++n_cold;
+            }
+        }
+
+        int n_gpu = 0;
+        if (n_cold > 0) {
+            if (hyb.pcie_share >= 0.99f) {
+                n_gpu = n_cold;
+            } else {
+                n_gpu = (int)std::lround((float)n_cold * hyb.pcie_share);
+                if (n_cold >= 2) n_gpu = std::clamp(n_gpu, 1, n_cold - 1);
+                else n_gpu = std::clamp(n_gpu, 0, n_cold);
+            }
+        }
+        // 1. Kick off PCIe DMA for GPU share into ping-pong buffer 0
+        if (n_gpu > 0) {
+            if (hyb.pf_buf_busy[0]) {
+                INK_CK(cudaEventSynchronize(hyb.pf_ev_done[0]));
+                hyb.pf_buf_busy[0] = false;
+            }
+            InkExpertDev* h_exp = hyb.h_pf_exp_pin[0];
+            for (int e = 0; e < kInkExperts; ++e) { h_exp[e] = {}; h_exp[e].tier = 2; }
+            size_t off = 0;
+            for (int i = 0; i < n_gpu; ++i) {
+                const int e = cold_e[i];
+                const auto& hm = hyb.host_meta[ip * kInkExperts + e];
+                const size_t b = (hm.body_bytes + 255ull) & ~255ull;
+                if (off + b > hyb.pf_stage_bytes) {
+                    // Fallback: overflow goes to CPU
+                    n_gpu = i;
+                    break;
+                }
+                h_exp[e].body_off = off;
+                h_exp[e].dn_off   = hm.dn_off;
+                h_exp[e].gu_code  = hm.gu_code;
+                h_exp[e].dn_code  = hm.dn_code;
+                h_exp[e].tier     = 0;
+                INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[0] + off, hm.body, hm.body_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                off += b;
+            }
+            if (n_gpu > 0) {
+                INK_CK(cudaMemcpyAsync(hyb.d_pf_exp_tmp[0], h_exp, (size_t)kInkExperts * sizeof(InkExpertDev), cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                INK_CK(cudaEventRecord(hyb.pf_ev_dma[0], hyb.pf_dma_st));
+            }
+        }
+
+        // 2. In parallel, kick off CPU AVX2 workers for the remaining cold experts
+        const int eff_cpu = n_cold - n_gpu;
+        uint32_t cpu_seq = 0;
+        if (eff_cpu > 0) {
+            for (int j = 0; j < eff_cpu; ++j) {
+                hyb.h_bell->slot_k[j]    = cold_k[n_gpu + j];
+                hyb.h_bell->expert_id[j] = cold_e[n_gpu + j];
+            }
+            cpu_seq = hyb.submit_cpu_jobs_async(ip, eff_cpu);
+        }
+
+        // 3. On main stream `st`, run resident tier==0 VRAM experts (overlaps both PCIe DMA & CPU!)
+        launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, 1, ws, force_exact_dec, false);
+
+        // 4. Wait for PCIe DMA and compute the streamed experts on GPU
+        if (n_gpu > 0) {
+            INK_CK(cudaStreamWaitEvent(st, hyb.pf_ev_dma[0], 0));
+            launch_ink_moe_dispatch_only(st, hyb.d_pf_stage[0], hyb.d_pf_exp_tmp[0], info, x_f32, 1, ws, force_exact_dec, true);
+            INK_CK(cudaEventRecord(hyb.pf_ev_done[0], st));
+            hyb.pf_buf_busy[0] = true;
+        }
+
+        // 5. Wait for CPU workers and collect their scaled outputs into ws.y_pair
+        if (eff_cpu > 0) {
+            hyb.wait_cpu_jobs(cpu_seq);
+            k_ink_collect_cpu_y<<<eff_cpu, 256, 0, st>>>(hyb.d_bell, eff_cpu, ws.topk_w, ws.y_pair);
+        }
     } else {
         // #6617: Clear y_pair so no unwritten slot can ever carry an earlier layer's stale output!
         INK_CK(cudaMemsetAsync(ws.y_pair, 0, (size_t)M * kInkTopK * kInkHidden * sizeof(float), st));
@@ -3007,11 +3260,28 @@ inline void launch_ink_moe_hybrid(
         host_list.reserve(kInkExperts);
         std::vector<int> cpu_eids;
         std::vector<std::pair<int, int>> cpu_pairs;  // (pair_id, expert_id)
+        // Fast single-binning Pascal SGEMM prefill path (for MX8; S_K & SF4 both use zero-sync 26 TOPS tiled dp4a_i8 on sm_61!):
+        const bool pascal_fast_pf = (M >= 24 && !hyb.ssd_only && cublas != nullptr && ws.pf_w_f32 != nullptr && ws.h_off_pin != nullptr
+                                     && !sm120::available() && !ink_has_int8_tc() && !ink_has_wmma_f16()
+                                     && !(current_sm_arch() == 61 && !info.has_mx8));
+        std::vector<int> vram_list;
         auto is_off_gpu = [&](int key) -> bool {
             return (hyb.host_meta[key].body != nullptr || hyb.host_meta[key].cold_ssd) &&
                    (hyb.key_to_slot.empty() || hyb.key_to_slot[key] < 0);
         };
-        if (M <= 16 && !hyb.ssd_only) {
+        if (pascal_fast_pf) {
+            k_ink_moe_bin<<<1, 128, 0, st>>>(experts, ws.topk_idx, M, 16, ws.tb, nullptr, 0, /*max_tier=*/2);
+            INK_CK(cudaMemcpyAsync(ws.h_off_pin, ws.tb.off, (size_t)(kInkExperts + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            INK_CK(cudaStreamSynchronize(st));
+            vram_list.reserve(kInkExperts);
+            for (int e = 0; e < kInkExperts; ++e) {
+                const int cnt = ws.h_off_pin[e + 1] - ws.h_off_pin[e];
+                if (cnt <= 0) continue;
+                const int key = ip * kInkExperts + e;
+                if (is_off_gpu(key)) host_list.push_back(e);
+                else                 vram_list.push_back(e);
+            }
+        } else if (M <= 16 && !hyb.ssd_only) {
             int32_t* h_idx = hyb.h_v_idx;
             int32_t h_idx_fallback[16 * kInkTopK] = {};
             if (!h_idx) h_idx = h_idx_fallback;
@@ -3045,12 +3315,14 @@ inline void launch_ink_moe_hybrid(
                     (hyb.key_to_slot.empty() || hyb.key_to_slot[key] < 0)) {
                     if (ecnt[e] == 0) host_list.push_back(e);
                     ++ecnt[e];
+                    hyb.record_host_miss(key);
                     ++hyb.stat_misses;
                 }
             }
             // Zero-cliff small-spill fast path: when <= 6 cold experts miss (~2-6 MB) and PCIe staging is ready,
             // stream ALL of them asynchronously over PCIe H2D to GPU Tensor Cores (< 0.15 ms, zero x_f32 D2H, zero CPU wait!)
-            const bool stream_all_pcie = !hyb.rtx5060ti_opt && (hyb.dec_pcie_share < 0.0) && (host_list.size() <= 6) &&
+            const bool stream_all_pcie = !hyb.rtx5060ti_opt && (hyb.dec_pcie_share < 0.0) &&
+                                         (host_list.size() <= 6 || hyb.n_threads <= 4) &&
                                          (hyb.d_pf_stage[0] != nullptr) && (hyb.pf_stage_bytes > 0);
             const double share = (hyb.dec_pcie_share >= 0.0) ? hyb.dec_pcie_share
                                : (stream_all_pcie ? 1.0
@@ -3226,20 +3498,33 @@ inline void launch_ink_moe_hybrid(
         if (!chunks.empty()) issue_dma(0, 0);
 
         // Run resident tier==0 VRAM experts on main stream `st` (quantizes x once!)
-        launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false);
+        if (pascal_fast_pf) {
+            for (int e : vram_list) {
+                const int row0 = ws.h_off_pin[e];
+                run_ink_moe_pascal_sgemm_one(st, cublas, sec4_base, experts, x_f32, ws, e, row0, ws.h_off_pin[e + 1] - row0);
+            }
+        } else {
+            launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false, cublas);
+        }
 
-        // Execute each streamed host chunk on GPU Tensor Cores while pf_dma_st overlaps the NEXT chunk!
+        // Execute each streamed host chunk on GPU Tensor Cores / cuBLAS while pf_dma_st overlaps the NEXT chunk!
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
             const int buf = (int)(ci & 1);
             if (ci + 1 < chunks.size()) {
                 issue_dma(ci + 1, 1 - buf);
             }
             INK_CK(cudaStreamWaitEvent(st, hyb.pf_ev_dma[buf], 0));
-            launch_ink_moe_dispatch_only(st, hyb.d_pf_stage[buf], hyb.d_pf_exp_tmp[buf], info, x_f32, M, ws, force_exact_dec, true);
+            if (pascal_fast_pf) {
+                for (int e : chunks[ci].eids) {
+                    const int row0 = ws.h_off_pin[e];
+                    run_ink_moe_pascal_sgemm_one(st, cublas, hyb.d_pf_stage[buf], hyb.d_pf_exp_tmp[buf], x_f32, ws, e, row0, ws.h_off_pin[e + 1] - row0);
+                }
+            } else {
+                launch_ink_moe_dispatch_only(st, hyb.d_pf_stage[buf], hyb.d_pf_exp_tmp[buf], info, x_f32, M, ws, force_exact_dec, true, cublas);
+            }
             INK_CK(cudaEventRecord(hyb.pf_ev_done[buf], st));
             hyb.pf_buf_busy[buf] = true;
         }
-
         // Concurrently evaluate CPU-assigned pairs for M=2..16 on the PERSISTENT worker pool (ZERO std::thread spawns!)
         // Deduplicates unique cold experts across M verify tokens -> ONE single weight read per expert!
         if (!cpu_pairs.empty()) {
@@ -3285,8 +3570,10 @@ inline void launch_ink_moe_hybrid(
     }
 
     // 3. Deterministic 8-slot weighted sum -> y_out [M, 2304]
-    dim3 rgrid((kInkHidden + 255) / 256, M);
-    k_ink_moe_reduce8<<<rgrid, 256, 0, st>>>(ws.y_pair, y_out, M);
+    if (run_reduce8) {
+        dim3 rgrid((kInkHidden + 255) / 256, M);
+        k_ink_moe_reduce8<<<rgrid, 256, 0, st>>>(ws.y_pair, y_out, M);
+    }
 }
 
 }  // namespace strata::ink
