@@ -12,7 +12,22 @@ main { flex: 1; min-height: 0; display: flex; }
 .st-header { position: relative; z-index: 2; flex: none; }
 .st-header .st-tabs { margin-left: var(--st-s-4); }
 #unload-btn { flex: none; height: 32px; padding: 0 12px; min-width: 7.75rem; }
-#model-select { flex: none; height: 32px; max-width: 14rem; padding: 0 8px; font-size: var(--st-fs-sm); }
+.model-picker { position: relative; flex: none; }
+.model-picker__btn { height: 32px; padding: 0 10px 0 14px; border-radius: var(--st-r-pill); font-size: var(--st-fs-sm); font-weight: 600; gap: 6px; max-width: 15rem; }
+.model-picker__label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-picker__chev { color: var(--st-ink-muted); transform: rotate(90deg); transition: transform var(--st-dur) var(--st-ease); }
+.model-picker[data-open="true"] .model-picker__chev { transform: rotate(270deg); }
+.model-picker[data-open="true"] .model-picker__btn { background: var(--st-surface-2); border-color: var(--st-focus); }
+.model-picker__menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 100%; width: max-content; max-width: 20rem;
+                      padding: 4px; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-md);
+                      box-shadow: var(--st-sh-pop); display: flex; flex-direction: column; gap: 2px; z-index: 30; }
+.model-picker__opt { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 12px; border: 0; border-radius: 8px;
+                     background: transparent; color: var(--st-ink-soft); font: 500 var(--st-fs-sm)/1.2 var(--st-font);
+                     text-align: left; cursor: pointer; white-space: nowrap; transition: background var(--st-dur), color var(--st-dur); }
+.model-picker__opt:hover { background: var(--st-surface-2); color: var(--st-ink); }
+.model-picker__opt[aria-selected="true"] { color: var(--st-ink); font-weight: 700; background: var(--st-accent-tint); }
+.model-picker__dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: transparent; }
+.model-picker__opt[aria-selected="true"] .model-picker__dot { background: var(--st-accent); }
 .st-header--clip #pill-text { display: none; }
 #drawer-close .st-icon { transform: rotate(-90deg); }
 
