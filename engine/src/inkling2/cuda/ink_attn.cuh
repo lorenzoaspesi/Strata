@@ -632,6 +632,175 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
     }
 }
 
+// =====================================================================// Fused Multi-Query Split-K Tree-Verify Global Attention (Reads KV ONCE across all M<=16 tree nodes!)
+// Grid: (8 KV heads, kInkAttnSplits=8), Block: 256 threads (8 warps).
+// Eliminates M-fold redundant PCIe reads when Global KV spills to pinned host RAM!
+// ============================================================================
+template <int MAX_PAIRS>
+__global__ void __launch_bounds__(256) k_ink_flash_gqa_splitk_tree(
+    const float* __restrict__ q,          // [M, 24, 128]
+    const float* __restrict__ rel_table,  // [M, 24, 1025]
+    const float* __restrict__ sinks,      // [M, 24]
+    InkKvVisitDesc kv,
+    int slot0,
+    const int32_t* __restrict__ q_pos,    // [M]
+    const float* __restrict__ tree_k,     // [M, 8, 128]
+    const float* __restrict__ tree_v,     // [M, 8, 128]
+    const uint8_t* __restrict__ tree_anc, // [M, 16]
+    const uint8_t* __restrict__ tree_dep, // [M]
+    float* __restrict__ part_m,           // [M, 24, kInkAttnSplits]
+    float* __restrict__ part_l,           // [M, 24, kInkAttnSplits]
+    float* __restrict__ part_o,           // [M, 24, kInkAttnSplits, 128]
+    int M) {
+    const int kh = blockIdx.x;  // 0..7
+    const int sp = blockIdx.y;  // 0..kInkAttnSplits-1
+    if (kh >= kInkKVHeads || sp >= kInkAttnSplits) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;  // 0..7
+    const int lane = tid & 31;  // 0..31 -> dims 4*lane .. 4*lane+3
+    const float scale = 0.08838834764831845f;
+    const int h0 = 3 * kh;
+    const int total_pairs = 3 * M;
+
+    // Each of the 8 warps owns up to MAX_PAIRS (m, r) query pairs!
+    int p_m[MAX_PAIRS];
+    int p_h[MAX_PAIRS];
+    int p_qp[MAX_PAIRS];
+    float mw[MAX_PAIRS];
+    float lw[MAX_PAIRS];
+    float a[MAX_PAIRS][4];
+    float4 qv[MAX_PAIRS];
+    int n_own = 0;
+
+#pragma unroll
+    for (int pi = 0; pi < MAX_PAIRS; ++pi) {
+        const int idx = warp + pi * 8;
+        if (idx < total_pairs) {
+            const int m = idx / 3;
+            const int h = h0 + (idx - m * 3);
+            p_m[pi]  = m;
+            p_h[pi]  = h;
+            p_qp[pi] = q_pos[m];
+            qv[pi]   = *(const float4*)(q + ((size_t)m * kInkHeads + h) * kInkHeadDim + lane * 4);
+            mw[pi]   = (sp == 0) ? sinks[(size_t)m * kInkHeads + h] : -1e30f;
+            lw[pi]   = (sp == 0) ? 1.0f : 0.0f;
+            a[pi][0] = a[pi][1] = a[pi][2] = a[pi][3] = 0.0f;
+            ++n_own;
+        } else {
+            p_m[pi] = 0; p_h[pi] = 0; p_qp[pi] = 0;
+            qv[pi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            mw[pi] = -1e30f; lw[pi] = 0.0f;
+            a[pi][0] = a[pi][1] = a[pi][2] = a[pi][3] = 0.0f;
+        }
+    }
+
+    const int tp0 = q_pos[0];
+    const int per_sp = (tp0 + kInkAttnSplits - 1) / kInkAttnSplits;
+    const int s_beg  = sp * per_sp;
+    const int s_end  = min(tp0, s_beg + per_sp);
+
+    // 16 KiB double-buffered 8-token tile (1 token/warp): overlaps next-tile PCIe loads with current-tile online softmax!
+    __shared__ float s_k[2][8][kInkHeadDim];
+    __shared__ float s_v[2][8][kInkHeadDim];
+
+    auto load_tile8 = [&](int k0, int buf) {
+        const int kp = k0 + warp;
+        if (kp < s_end) {
+            float4 kv4, vv4;
+            ink_kv_load4(kv, slot0, kp, kh, lane, kv4, vv4);
+            *(float4*)(&s_k[buf][warp][lane * 4]) = kv4;
+            *(float4*)(&s_v[buf][warp][lane * 4]) = vv4;
+        }
+    };
+
+    if (s_beg < s_end) {
+        load_tile8(s_beg, 0);
+        __syncthreads();
+    }
+    int cur = 0;
+    for (int k0 = s_beg; k0 < s_end; k0 += 8) {
+        const int kt = min(8, s_end - k0);
+        const int nxt = 1 - cur;
+        const int k_next = k0 + 8;
+        float4 kv4_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv4_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int kp_n = k_next + warp;
+        const bool has_next = (kp_n < s_end);
+        if (has_next) {
+            ink_kv_load4(kv, slot0, kp_n, kh, lane, kv4_n, vv4_n);
+        }
+
+        for (int t = 0; t < kt; ++t) {
+            const float4 kv4 = *(const float4*)(&s_k[cur][t][lane * 4]);
+            const float4 vv4 = *(const float4*)(&s_v[cur][t][lane * 4]);
+            const int kp = k0 + t;
+#pragma unroll
+            for (int pi = 0; pi < MAX_PAIRS; ++pi) {
+                if (pi < n_own) {
+                    const float dot = warp_sum(qv[pi].x * kv4.x + qv[pi].y * kv4.y + qv[pi].z * kv4.z + qv[pi].w * kv4.w) * scale;
+                    const int dist = min(max(p_qp[pi] - kp, 0), kInkRelExtent);
+                    const float sc = dot + rel_table[((size_t)p_m[pi] * kInkHeads + p_h[pi]) * (kInkRelExtent + 1) + dist];
+                    const float mn = fmaxf(mw[pi], sc);
+                    const float al = __expf(mw[pi] - mn);
+                    const float p  = __expf(sc - mn);
+                    lw[pi] = lw[pi] * al + p;
+                    a[pi][0] = a[pi][0] * al + p * vv4.x;
+                    a[pi][1] = a[pi][1] * al + p * vv4.y;
+                    a[pi][2] = a[pi][2] * al + p * vv4.z;
+                    a[pi][3] = a[pi][3] * al + p * vv4.w;
+                    mw[pi] = mn;
+                }
+            }
+        }
+        if (has_next) {
+            *(float4*)(&s_k[nxt][warp][lane * 4]) = kv4_n;
+            *(float4*)(&s_v[nxt][warp][lane * 4]) = vv4_n;
+        }
+        if (k_next < s_end) __syncthreads();
+        cur = nxt;
+    }
+
+    // Split 0 also attends each tree node's exact uncommitted ancestor chain (<= 16 keys in VRAM)!
+    if (sp == 0) {
+#pragma unroll
+        for (int pi = 0; pi < MAX_PAIRS; ++pi) {
+            if (pi < n_own) {
+                const int m = p_m[pi];
+                const int dep = (int)tree_dep[m];
+                for (int d_i = 0; d_i <= dep; ++d_i) {
+                    const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + d_i];
+                    const int kp = tp0 + d_i;
+                    const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
+                    const float4 kv4 = *(const float4*)(tree_k + tbase);
+                    const float4 vv4 = *(const float4*)(tree_v + tbase);
+                    const float dot = warp_sum(qv[pi].x * kv4.x + qv[pi].y * kv4.y + qv[pi].z * kv4.z + qv[pi].w * kv4.w) * scale;
+                    const int dist = min(max(p_qp[pi] - kp, 0), kInkRelExtent);
+                    const float sc = dot + rel_table[((size_t)m * kInkHeads + p_h[pi]) * (kInkRelExtent + 1) + dist];
+                    const float mn = fmaxf(mw[pi], sc);
+                    const float al = __expf(mw[pi] - mn);
+                    const float p  = __expf(sc - mn);
+                    lw[pi] = lw[pi] * al + p;
+                    a[pi][0] = a[pi][0] * al + p * vv4.x;
+                    a[pi][1] = a[pi][1] * al + p * vv4.y;
+                    a[pi][2] = a[pi][2] * al + p * vv4.z;
+                    a[pi][3] = a[pi][3] * al + p * vv4.w;
+                    mw[pi] = mn;
+                }
+            }
+        }
+    }
+
+    // Write each owned pair's split result directly (no intra-CTA merge needed!)
+#pragma unroll
+    for (int pi = 0; pi < MAX_PAIRS; ++pi) {
+        if (pi < n_own) {
+            const size_t idx_sp = ((size_t)p_m[pi] * kInkHeads + p_h[pi]) * kInkAttnSplits + sp;
+            if (lane == 0) { part_m[idx_sp] = mw[pi]; part_l[idx_sp] = lw[pi]; }
+            *(float4*)(part_o + idx_sp * kInkHeadDim + lane * 4) = make_float4(a[pi][0], a[pi][1], a[pi][2], a[pi][3]);
+        }
+    }
+}
+
 // Merge n_splits (8..32) + fused * sigmoid(gate_attn)! Grid: (24 heads, M), Block: 128 (1 dim/thread!)
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_merge(
     const float* __restrict__ part_m,     // [M, 24, n_splits]
@@ -1120,6 +1289,150 @@ __global__ void __launch_bounds__(128) k_ink_pf_accum_tile(
         if (gate_attn) res *= 1.0f / (1.0f + __expf(-gate_attn[ob]));
         out[ob] = res;
     }
+}
+
+// ============================================================================
+// 5. Pascal (sm_61) Tiled FP32 Flash-cuBLAS Prefill Attention (24 MiB fixed VRAM up to 262K ctx!)
+//    Reads each KV token (VRAM or mapped host RAM) ONCE per chunk instead of M times!
+// ============================================================================
+__global__ void __launch_bounds__(128) k_ink_pf32_pack_q(
+    const float* __restrict__ q_in,       // [M, 24, 128]
+    const float* __restrict__ sinks,      // [M, 24]
+    float* __restrict__ q_out,            // [3, 8, M, 128]
+    float* __restrict__ o_out,            // [3, 8, M, 128] (zeroed)
+    float* __restrict__ m_out,            // [3, 8, M]      (initialized to sink)
+    float* __restrict__ l_out,            // [3, 8, M]      (initialized to 1.0f)
+    int M) {
+    const int h = blockIdx.x;   // 0..23
+    const int m = blockIdx.y;   // 0..M-1
+    const int d = threadIdx.x;  // 0..127
+    if (h >= kInkHeads || m >= M) return;
+    const int kh = h / 3;
+    const int g  = h - 3 * kh;
+    const size_t gh_m = ((size_t)(g * kInkKVHeads + kh) * M + m);
+    q_out[gh_m * kInkHeadDim + d] = q_in[((size_t)m * kInkHeads + h) * kInkHeadDim + d];
+    o_out[gh_m * kInkHeadDim + d] = 0.0f;
+    if (d == 0) {
+        m_out[gh_m] = sinks[(size_t)m * kInkHeads + h];
+        l_out[gh_m] = 1.0f;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_ink_pf32_pack_kv(
+    InkKvVisitDesc kv,
+    int slot0, int k_start, int K_len,
+    float* __restrict__ k_out,            // [8, K_len, 128]
+    float* __restrict__ v_out) {          // [8, K_len, 128]
+    const int kh = blockIdx.x;  // 0..7
+    const int ki = blockIdx.y;  // 0..K_len-1
+    const int d  = threadIdx.x; // 0..127
+    if (kh >= kInkKVHeads || ki >= K_len) return;
+    const int kp = k_start + ki;
+    const int p_idx = kv.is_swa ? (kp % kv.cap_pos) : min(max(kp, 0), kv.cap_pos - 1);
+    const bool use_host = (!kv.is_swa && kv.host_cap > 0 && p_idx >= kv.dev_cap);
+    const int stride = use_host ? kv.host_cap : (kv.host_cap > 0 ? kv.dev_cap : kv.cap_pos);
+    const int pos_l  = use_host ? (p_idx - kv.dev_cap) : p_idx;
+    const size_t hbase = ((size_t)slot0 * stride + pos_l) * kInkKVHeads + kh;
+    const size_t base  = hbase * kInkHeadDim + d;
+    float kf, vf;
+    if (kv.kv_fmt == 0) {
+        kf = __half2float((use_host ? kv.h_k_f16 : kv.k_f16)[base]);
+        vf = __half2float((use_host ? kv.h_v_f16 : kv.v_f16)[base]);
+    } else if (kv.kv_fmt == 1) {
+        kf = e4m3_to_f32((use_host ? kv.h_k_f8 : kv.k_f8)[base]) * (use_host ? kv.h_k_sc : kv.k_sc)[hbase];
+        vf = e4m3_to_f32((use_host ? kv.h_v_f8 : kv.v_f8)[base]) * (use_host ? kv.h_v_sc : kv.v_sc)[hbase];
+    } else if (kv.kv_fmt == 2) {
+        kf = (float)(int8_t)(use_host ? kv.h_k_f8 : kv.k_f8)[base] * (use_host ? kv.h_k_sc : kv.k_sc)[hbase];
+        vf = (float)(int8_t)(use_host ? kv.h_v_f8 : kv.v_f8)[base] * (use_host ? kv.h_v_sc : kv.v_sc)[hbase];
+    } else {
+        kf = (float)(int8_t)(use_host ? kv.h_k_f8 : kv.k_f8)[base] * (use_host ? kv.h_k_sc : kv.k_sc)[hbase];
+        const uint8_t pb = (use_host ? kv.h_v_f8 : kv.v_f8)[hbase * (kInkHeadDim / 2) + (d >> 1)];
+        const int qv = (int)((d & 1) ? (pb >> 4) : (pb & 0xFu)) - 8;
+        vf = (float)qv * (use_host ? kv.h_v_sc : kv.v_sc)[hbase];
+    }
+    const size_t dst = ((size_t)kh * K_len + ki) * kInkHeadDim + d;
+    k_out[dst] = kf;
+    v_out[dst] = vf;
+}
+
+__global__ void __launch_bounds__(256) k_ink_pf32_online_softmax_rescale(
+    float* __restrict__ s_io,             // [8, C, Kt] in: raw QK^T/sqrt(d), out: unnormalized exp(s - m_new)
+    const float* __restrict__ rel_table,  // [M, 24, 1025]
+    float* __restrict__ m_io,             // [3, 8, M]
+    float* __restrict__ l_io,             // [3, 8, M]
+    float* __restrict__ o_io,             // [3, 8, M, 128] (rescaled by exp(m_old - m_new))
+    int g, int q0, int C, int k0, int Kt, int p0_val, int M, bool is_swa) {
+    const int ci  = blockIdx.x;  // 0..C-1
+    const int kh  = blockIdx.y;  // 0..7
+    const int tid = threadIdx.x; // 0..255
+    if (ci >= C || kh >= kInkKVHeads) return;
+    const int h  = 3 * kh + g;
+    const int m  = q0 + ci;
+    const int qp = p0_val + m;
+    const size_t gh_m = (size_t)(g * kInkKVHeads + kh) * M + m;
+    float* s_row = s_io + ((size_t)kh * C + ci) * Kt;
+    const float* rt = rel_table + ((size_t)m * kInkHeads + h) * (kInkRelExtent + 1);
+
+    __shared__ float sh[8];
+    const float m_old = m_io[gh_m];
+    float mx = m_old;
+    for (int ki = tid; ki < Kt; ki += 256) {
+        const int kp = k0 + ki;
+        const int dist = qp - kp;
+        if (kp <= qp && (!is_swa || dist < kInkSwaWin)) {
+            mx = fmaxf(mx, s_row[ki] + rt[min(dist, kInkRelExtent)]);
+        }
+    }
+    mx = warp_max(mx);
+    if ((tid & 31) == 0) sh[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? sh[tid] : -1e30f;
+        v = warp_max(v);
+        if (tid == 0) sh[0] = v;
+    }
+    __syncthreads();
+    const float m_new = sh[0];
+    const float alpha = __expf(m_old - m_new);
+
+    float l_tile = 0.0f;
+    for (int ki = tid; ki < Kt; ki += 256) {
+        const int kp = k0 + ki;
+        const int dist = qp - kp;
+        float p = 0.0f;
+        if (kp <= qp && (!is_swa || dist < kInkSwaWin)) {
+            p = __expf(s_row[ki] + rt[min(dist, kInkRelExtent)] - m_new);
+            l_tile += p;
+        }
+        s_row[ki] = p;
+    }
+    l_tile = block_sum(l_tile, sh);
+    if (tid < kInkHeadDim && alpha != 1.0f) {
+        o_io[gh_m * kInkHeadDim + tid] *= alpha;
+    }
+    if (tid == 0) {
+        m_io[gh_m] = m_new;
+        l_io[gh_m] = l_io[gh_m] * alpha + l_tile;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_ink_pf32_finish_o_gate(
+    const float* __restrict__ o_in,       // [3, 8, M, 128]
+    const float* __restrict__ l_in,       // [3, 8, M]
+    const float* __restrict__ gate_attn,  // [M, 24, 128]
+    float* __restrict__ out,              // [M, 24, 128]
+    int M) {
+    const int h = blockIdx.x;   // 0..23
+    const int m = blockIdx.y;   // 0..M-1
+    const int d = threadIdx.x;  // 0..127
+    if (h >= kInkHeads || m >= M) return;
+    const int kh = h / 3;
+    const int g  = h - 3 * kh;
+    const size_t gh_m = (size_t)(g * kInkKVHeads + kh) * M + m;
+    const size_t ob = ((size_t)m * kInkHeads + h) * kInkHeadDim + d;
+    float v = o_in[gh_m * kInkHeadDim + d] / l_in[gh_m];
+    if (gate_attn) v *= 1.0f / (1.0f + __expf(-gate_attn[ob]));
+    out[ob] = v;
 }
 
 }  // namespace strata::ink
