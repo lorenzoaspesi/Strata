@@ -278,6 +278,14 @@ struct InkCudaModel {
     bool trunk_attn_fp16 = false;  // true on sm_70/75: .attn.* BF16 weights converted in-place to FP16 at load!
 
     uint8_t* d_trunk = nullptr;
+    uint8_t* h_embed_pinned = nullptr;    // optional host-mapped embed.weight on tight 8 GiB GPUs (+442 MiB VRAM!)
+    uint8_t* d_embed_ptr    = nullptr;
+    uint8_t* h_mw1_pinned   = nullptr;    // optional host-mapped dspark markov_w1 on tight 8 GiB GPUs (+50 MiB VRAM!)
+    uint8_t* d_mw1_ptr      = nullptr;
+    uint8_t* d_unembed_arena  = nullptr;  // optional swappable unembed.weight (~360 MiB): doubles as M=512 prefill arena on 8 GiB SQ-15!
+    uint8_t* h_unembed_pinned = nullptr;
+    size_t   unembed_bytes    = 0;
+    bool     unembed_resident = true;
     void*    h_embed_raw = nullptr;      // opt-in mapped pinned host RAM for model.llm.embed.weight (0 MiB VRAM!)
     uint8_t* d_embed_mapped = nullptr;   // GPU device pointer to h_embed_raw
     bool     all_sf4_vram = false;       // true when opt-in 100%-VRAM compact mode placed all 3,072 experts as SF4 in GDDR7
@@ -326,7 +334,18 @@ struct InkCudaModel {
         return d_trunk + man.get(name).off;
     }
     const uint8_t* embed_ptr() const {
-        return d_embed_mapped ? d_embed_mapped : (d_trunk + man.get("model.llm.embed.weight").off);
+        return d_embed_ptr ? d_embed_ptr : (d_embed_mapped ? d_embed_mapped : trunk_ptr("model.llm.embed.weight"));
+    }
+    const uint8_t* mw1_ptr() const {
+        return d_mw1_ptr ? d_mw1_ptr : trunk_ptr("dspark.markov_head.markov_w1.weight");
+    }
+    const uint8_t* unembed_ptr() const {
+        return d_unembed_arena ? d_unembed_arena : trunk_ptr("model.llm.unembed.weight");
+    }
+    void restore_unembed(cudaStream_t st) {
+        if (!d_unembed_arena || unembed_resident) return;
+        INK_CK(cudaMemcpyAsync(d_unembed_arena, h_unembed_pinned, unembed_bytes, cudaMemcpyHostToDevice, st));
+        unembed_resident = true;
     }
     const uint8_t* trunk_ptr_stage(int s, const std::string& name) const {
         if (!ls_active || s <= 0) return d_trunk + man.get(name).off;
@@ -369,11 +388,13 @@ struct InkCudaModel {
         path = strata_path;
         primary_gpu = gpu_id;
         INK_CK(cudaSetDevice(primary_gpu));
+        size_t vtot_init = 0, vfree_init = 0;
         {
             cudaDeviceProp prop{};
             INK_CK(cudaGetDeviceProperties(&prop, primary_gpu));
             sm_cc = prop.major * 10 + prop.minor;
         }
+        INK_CK(ink_cuda_mem_info(&vfree_init, &vtot_init));
         if (!rd.open(strata_path, err)) return false;
         parse_ink_manifest(rd.manifest_json(), man, true);
 
@@ -382,6 +403,13 @@ struct InkCudaModel {
         sec4_bytes  = (size_t)hdr.sections[4].byte_length;
 
         double t0 = now_s();
+        // 1. Load Section 1 (GPU Trunk + DSpark). On tight 8 GiB GPUs where experts spill, offload lookup-only
+        //    embedding tables (model.llm.embed.weight ~442 MiB + dspark.markov_head.markov_w1.weight ~50 MiB)
+        //    to mapped pinned host RAM (only 1 row = 2.3 KB read per token -> ~0.2 us over PCIe!) to reclaim ~492 MiB VRAM!
+        const bool offload_emb = (vtot_init <= (10ull << 30)) && (vfree_init < trunk_bytes + sec4_bytes + (1024ull << 20));
+        const bool use_unembed_arena = offload_emb
+            && man.trunk.count("model.llm.unembed.weight")
+            && (man.trunk.at("model.llm.unembed.weight").bytes >= (256ull << 20));
         const auto& opt5060_ld = ink_rtx5060ti_cfg(primary_gpu);
         const bool compact_was_on_pre = opt5060_ld.compact_vram;   // the plan was made with COMPACT's memory plan; a refusal below changes the table (PLAN-0225 item 23)
         size_t vfree_pre = 0, vtot_pre = 0;
@@ -771,6 +799,66 @@ struct InkCudaModel {
                 unembed_screen.ready    = true;
             }
             compact_trunk_built = true;   // only once the whole compact trunk is on the card
+        } else if (offload_emb && man.trunk.count("model.llm.embed.weight")) {
+            struct TEntry { std::string name; uint64_t orig_off; uint64_t bytes; bool is_dspark; };
+            std::vector<TEntry> vram_list;
+            vram_list.reserve(man.trunk.size() + man.dspark.size());
+            size_t compact_bytes = 0;
+            for (const auto& kv : man.trunk) {
+                if (kv.first == "model.llm.embed.weight") continue;
+                if (use_unembed_arena && kv.first == "model.llm.unembed.weight") continue;
+                vram_list.push_back({kv.first, kv.second.off, kv.second.bytes, false});
+            }
+            for (const auto& kv : man.dspark) {
+                if (kv.first == "dspark.markov_head.markov_w1.weight") continue;
+                vram_list.push_back({kv.first, kv.second.off, kv.second.bytes, true});
+            }
+            std::sort(vram_list.begin(), vram_list.end(), [](const TEntry& a, const TEntry& b) { return a.orig_off < b.orig_off; });
+            std::vector<uint64_t> new_offs(vram_list.size());
+            for (size_t i = 0; i < vram_list.size(); ++i) {
+                compact_bytes = (compact_bytes + 255ull) & ~255ull;
+                new_offs[i] = compact_bytes;
+                if (vram_list[i].is_dspark) man.dspark[vram_list[i].name].off = compact_bytes;
+                else                        man.trunk[vram_list[i].name].off  = compact_bytes;
+                compact_bytes += vram_list[i].bytes;
+            }
+            compact_bytes = (compact_bytes + 255ull) & ~255ull;
+
+            INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, compact_bytes)));
+            const size_t CH = 64ull << 20;
+            uint8_t* hbuf = halloc_pinned<uint8_t>(CH);
+            for (size_t i = 0; i < vram_list.size(); ++i) {
+                size_t done = 0;
+                const uint64_t fbase = hdr.sections[1].file_offset + vram_list[i].orig_off;
+                while (done < vram_list[i].bytes) {
+                    const size_t want = std::min<size_t>(CH, vram_list[i].bytes - done);
+                    if (!rd.read_at(fbase + done, hbuf, want, err)) { cudaFreeHost(hbuf); return false; }
+                    INK_CK(cudaMemcpy(d_trunk + new_offs[i] + done, hbuf, want, cudaMemcpyHostToDevice));
+                    done += want;
+                }
+            }
+            INK_CK(cudaFreeHost(hbuf));
+
+            auto load_mapped = [&](std::unordered_map<std::string, TensorInfo>& tbl, const std::string& tname, uint8_t*& h_ptr, uint8_t*& d_ptr) -> bool {
+                auto it = tbl.find(tname);
+                if (it == tbl.end()) return true;
+                INK_CK(cudaHostAlloc(&h_ptr, it->second.bytes, cudaHostAllocMapped));
+                if (!rd.read_at(hdr.sections[1].file_offset + it->second.off, h_ptr, it->second.bytes, err)) return false;
+                INK_CK(cudaHostGetDevicePointer(&d_ptr, h_ptr, 0));
+                return true;
+            };
+            if (!load_mapped(man.trunk,  "model.llm.embed.weight", h_embed_pinned, d_embed_ptr)) return false;
+            if (!load_mapped(man.dspark, "dspark.markov_head.markov_w1.weight", h_mw1_pinned, d_mw1_ptr)) return false;
+            if (use_unembed_arena) {
+                const auto& ui = man.trunk.at("model.llm.unembed.weight");
+                unembed_bytes = (size_t)ui.bytes;
+                INK_CK(cudaHostAlloc(&h_unembed_pinned, unembed_bytes, cudaHostAllocDefault));
+                if (!rd.read_at(hdr.sections[1].file_offset + ui.off, h_unembed_pinned, unembed_bytes, err)) return false;
+                INK_CK(cudaMalloc(&d_unembed_arena, unembed_bytes));
+                INK_CK(cudaMemcpy(d_unembed_arena, h_unembed_pinned, unembed_bytes, cudaMemcpyHostToDevice));
+                unembed_resident = true;
+            }
+            trunk_bytes = compact_bytes + unembed_bytes;
         } else {
             // 1. Load Section 1 (Contiguous GPU Trunk + DSpark) in one DMA transfer
             INK_CK(cudaMalloc(&d_trunk, trunk_bytes));
@@ -846,11 +934,14 @@ struct InkCudaModel {
             std::fprintf(stderr, "\n");
         }
         // Guaranteed headroom BEFORE sizing VRAM experts: KV init + O(1) prefill ws (144 MiB) + DSpark + runner ws + OS/WDDM floor!
+        const bool ultra_tight_8g = (vtot <= (10ull << 30)) && (sec4_bytes > (9ull << 30));
         const size_t wddm_floor = wddm_safety_floor(vtot);
-        const size_t base_reserve = ((vtot >= (20ull << 30)) ? (1600ull << 20)
-                                   : (vtot <= (13ull << 30)) ? (960ull << 20)
-                                                             : (1280ull << 20)) + (wddm_floor > (512ull << 20) ? (wddm_floor - (512ull << 20)) : 0ull);
-        const size_t reserve = std::max(base_reserve, extra_reserve_bytes + wddm_floor);
+        const size_t base_reserve = (vtot >= (20ull << 30)) ? (1600ull << 20)
+                                  : ultra_tight_8g          ? (360ull << 20)
+                                  : (vtot <= (10ull << 30)) ? (640ull << 20)
+                                  : ((vtot <= (13ull << 30)) ? (960ull << 20) : (1280ull << 20))
+                                    + (wddm_floor > (512ull << 20) ? (wddm_floor - (512ull << 20)) : 0ull);
+        const size_t reserve = (vtot <= (10ull << 30)) ? std::max(base_reserve, extra_reserve_bytes) : std::max(base_reserve, extra_reserve_bytes + wddm_floor);
         const size_t user_vram_cap = (vram_experts_gb >= 0.0)
             ? static_cast<size_t>(vram_experts_gb * 1073741824.0)
             : static_cast<size_t>(-1);
@@ -1076,10 +1167,18 @@ struct InkCudaModel {
             size_t max_body_all = 0;
             for (const auto& e : dir) max_body_all = std::max<size_t>(max_body_all, e.body_bytes);
             const size_t pf_bytes = 2 * InkHybridEngine::pf_stage_size(max_body_all);
-            const size_t hyb_post_res = opt5060.pack
-                ? std::max(reserve, (size_t)(960ull << 20) + wddm_floor / 2)
-                : std::max(reserve, (size_t)(1408ull << 20) + wddm_floor / 2);
-            const size_t hyb_reserve = hyb_post_res + pf_bytes + (64ull << 20);
+            const size_t hyb_post_res = use_unembed_arena
+                ? ((sec4_bytes > (9ull << 30)) ? (332ull << 20) : (460ull << 20))
+                : ultra_tight_8g
+                    ? (360ull << 20)
+                    : (vtot <= (10ull << 30))
+                        ? (640ull << 20)
+                        : opt5060.pack
+                            ? std::max(reserve, (size_t)(960ull << 20) + wddm_floor / 2)
+                            : std::max(reserve, (size_t)(1408ull << 20) + wddm_floor / 2);
+            const size_t hyb_reserve = hyb_post_res + (use_unembed_arena ? (40ull << 20)
+                                                    : ultra_tight_8g     ? (32ull << 20)
+                                                    : (vtot <= (10ull << 30) ? (64ull << 20) : (pf_bytes + (64ull << 20))));
             size_t vram_budget = (vfree > hyb_reserve) ? (vfree - hyb_reserve) : 0;
             if (user_vram_cap < vram_budget) vram_budget = user_vram_cap;
             const size_t ram_cap = safe_host_ram_cap(ram_experts_gb, ssd_experts);
@@ -1177,9 +1276,11 @@ struct InkCudaModel {
             // pinned-RAM VRAM page tables can never starve pf_buf to 0 MB and silently skip host experts!
             if (n_host_experts > 0) {
                 hybrid.start_workers(cpu_threads);
-                if (!hybrid.alloc_pf_stage(max_exp_bytes)) {
-                    err = "not enough free VRAM for the 2x prefill staging buffers required by host experts; close other GPU apps or use a smaller pack";
-                    return false;
+                if (vtot > (10ull << 30)) {
+                    if (!hybrid.alloc_pf_stage(max_exp_bytes)) {
+                        err = "not enough free VRAM for the 2x prefill staging buffers required by host experts; close other GPU apps or use a smaller pack";
+                        return false;
+                    }
                 }
             }
             if (tier_mode) {
@@ -1424,11 +1525,11 @@ struct InkCudaModel {
                 unembed_screen.eps = dalloc<float>(unembed_screen.V);
                 if (ui.fmt == FMT_BF16) {
                     k_ink_build_unembed_screen_bf16<<<(unembed_screen.V + 7) / 8, 256>>>(
-                        reinterpret_cast<const uint16_t*>(d_trunk + ui.off),
+                        reinterpret_cast<const uint16_t*>(unembed_ptr()),
                         unembed_screen.q8, unembed_screen.sc, unembed_screen.eps, unembed_screen.V);
                 } else {
                     k_ink_build_unembed_screen_s6k<<<(unembed_screen.V + 7) / 8, 256>>>(
-                        d_trunk + ui.off,
+                        unembed_ptr(),
                         unembed_screen.q8, unembed_screen.sc, unembed_screen.eps, unembed_screen.V);
                 }
                 INK_CK(cudaDeviceSynchronize());
@@ -2939,6 +3040,11 @@ struct InkCudaModel {
         elastic_src.clear(); elastic_arena_off.clear(); elastic_armed = false; elastic_arena_ready = false; elastic_tier = false; elastic_arena_used = 0; elastic_compact = false; elastic_compact_sf4_only = false;
         if (d_sec4) { cudaFree(d_sec4); d_sec4 = nullptr; }
         if (h_sec4_pinned) { cudaFreeHost(h_sec4_pinned); h_sec4_pinned = nullptr; }
+        if (h_embed_pinned) { cudaFreeHost(h_embed_pinned); h_embed_pinned = nullptr; d_embed_ptr = nullptr; }
+        if (h_mw1_pinned)   { cudaFreeHost(h_mw1_pinned);   h_mw1_pinned = nullptr;   d_mw1_ptr = nullptr; }
+        if (d_unembed_arena)  { cudaFree(d_unembed_arena); d_unembed_arena = nullptr; }
+        if (h_unembed_pinned) { cudaFreeHost(h_unembed_pinned); h_unembed_pinned = nullptr; }
+        unembed_bytes = 0; unembed_resident = true;
         if (h_embed_raw) { cudaFreeHost(h_embed_raw); h_embed_raw = nullptr; d_embed_mapped = nullptr; }
         fp8_trunk.free_all();
         all_sf4_vram = false;
@@ -3049,7 +3155,8 @@ struct InkCudaRunner {
     float** d_sconv_pool_arr = nullptr;
     int32_t* d_acc_path = nullptr;
     __nv_bfloat16 *d_x_bf16 = nullptr;
-    __nv_bfloat16 *d_w_scratch = nullptr;  // [max_N, max_K] BF16 scratch for Q8_ROW / S_K cuBLAS prefill
+    __nv_bfloat16 *d_w_scratch = nullptr;  // [w_scratch_elems] BF16 scratch for Q8_ROW / S_K cuBLAS prefill
+    size_t         w_scratch_elems = (size_t)kInkDsparkInter * kInkHidden;
     // Opt-in RTX 5090 (STRATA_INK_RTX5090=1) pre-packed fused BF16 QKV+R+Gate & BF16 Loop Controller pools
     __nv_bfloat16 *d_rtx_qkv_pool = nullptr;
     __nv_bfloat16 *d_rtx_qkv[24] = {};
@@ -3060,6 +3167,10 @@ struct InkCudaRunner {
     rtx5090::Rtx5090Fp8Engine fp8_eng;         // Opt-in RTX 5090 runtime FP8_E4M3 trunk & controller engine (672 MB)!
     int8_t* d_xq8 = nullptr;               // activations of a Q8_0 dense GEMM, quantized into the mma B-fragment order (k_ink_quant_x_q8f)
     float*  d_xs8 = nullptr;               // and their scales, one per (token, 32-wide block)
+    // Pascal sm_61 Fixed-VRAM (24 MiB) Tiled FP32 Flash-cuBLAS Prefill Attention workspace (works up to 262K ctx!)
+    float *d_pf32_q = nullptr, *d_pf32_k = nullptr, *d_pf32_v = nullptr;
+    float *d_pf32_s = nullptr, *d_pf32_o = nullptr, *d_pf32_m = nullptr, *d_pf32_l = nullptr;
+    int pf32_m_cap = 0;
 
     // Logits & screened argmax buffers
     float   *d_logits = nullptr;      // [logits_cap, 200058] (allocated lazily if full logits needed)
@@ -3141,6 +3252,79 @@ struct InkCudaRunner {
     float *d_peer_x = nullptr, *d_peer_y = nullptr, *d_peer_y_rx = nullptr;
     float *h_ep_x = nullptr, *h_ep_w = nullptr, *h_ep_y = nullptr;
     int32_t *h_ep_idx = nullptr;
+
+    // Swappable workspace pointer bank: when m.d_unembed_arena != nullptr (SQ-15 on 8 GiB GPUs),
+    // dec_ptrs holds permanent decode_batch=16 buffers (CUDA-Graph invariant!) and pf_ptrs carves
+    // M=512 prefill activations + MoE workspace + FP32 Flash-cuBLAS attention inside d_unembed_arena!
+    struct InkWorkPtrs {
+        float *d_cur = nullptr, *d_prelude = nullptr, *d_bank_out = nullptr;
+        float *d_blocks[8] = {}, *d_prelude_blocks[2] = {}, *d_bank[4] = {};
+        float *d_mixed = nullptr, *d_msgs = nullptr, *d_inp0 = nullptr, *d_inp1 = nullptr, *d_inp2 = nullptr;
+        float *d_q = nullptr, *d_k_raw = nullptr, *d_v_raw = nullptr, *d_k = nullptr, *d_v = nullptr, *d_r = nullptr;
+        float *d_k_dyn = nullptr, *d_v_dyn = nullptr, *d_sinks = nullptr, *d_gate_attn = nullptr, *d_rel_table = nullptr;
+        float *d_attn_out = nullptr, *d_wo_raw = nullptr, *d_moe_in = nullptr, *d_moe_raw = nullptr, *d_h_norm = nullptr;
+        float *d_taps[4] = {};
+        float *d_ctrl_cat = nullptr, *d_ctrl_gate = nullptr, *d_ctrl_gain = nullptr, *d_ctrl_forget = nullptr;
+        __nv_bfloat16 *d_x_bf16 = nullptr;
+    };
+    InkWorkPtrs dec_ptrs{}, pf_ptrs{};
+    uint8_t* pf_moe_base = nullptr;
+    int decode_batch = 0;
+    bool in_prefill_arena = false;
+    bool pf32_in_arena = false;
+
+    void snapshot_to(InkWorkPtrs& dst) const {
+        dst.d_cur = d_cur; dst.d_prelude = d_prelude; dst.d_bank_out = d_bank_out;
+        for (int i = 0; i < 8; ++i) dst.d_blocks[i] = d_blocks[i];
+        for (int i = 0; i < 2; ++i) dst.d_prelude_blocks[i] = d_prelude_blocks[i];
+        for (int i = 0; i < 4; ++i) dst.d_bank[i] = d_bank[i];
+        dst.d_mixed = d_mixed; dst.d_msgs = d_msgs; dst.d_inp0 = d_inp0; dst.d_inp1 = d_inp1; dst.d_inp2 = d_inp2;
+        dst.d_q = d_q; dst.d_k_raw = d_k_raw; dst.d_v_raw = d_v_raw; dst.d_k = d_k; dst.d_v = d_v; dst.d_r = d_r;
+        dst.d_k_dyn = d_k_dyn; dst.d_v_dyn = d_v_dyn; dst.d_sinks = d_sinks; dst.d_gate_attn = d_gate_attn; dst.d_rel_table = d_rel_table;
+        dst.d_attn_out = d_attn_out; dst.d_wo_raw = d_wo_raw; dst.d_moe_in = d_moe_in; dst.d_moe_raw = d_moe_raw; dst.d_h_norm = d_h_norm;
+        for (int i = 0; i < 4; ++i) dst.d_taps[i] = d_taps[i];
+        dst.d_ctrl_cat = d_ctrl_cat; dst.d_ctrl_gate = d_ctrl_gate; dst.d_ctrl_gain = d_ctrl_gain; dst.d_ctrl_forget = d_ctrl_forget;
+        dst.d_x_bf16 = d_x_bf16;
+    }
+
+    void apply_ptrs(const InkWorkPtrs& src) {
+        d_cur = src.d_cur; d_prelude = src.d_prelude; d_bank_out = src.d_bank_out;
+        for (int i = 0; i < 8; ++i) d_blocks[i] = src.d_blocks[i];
+        for (int i = 0; i < 2; ++i) d_prelude_blocks[i] = src.d_prelude_blocks[i];
+        for (int i = 0; i < 4; ++i) d_bank[i] = src.d_bank[i];
+        d_mixed = src.d_mixed; d_msgs = src.d_msgs; d_inp0 = src.d_inp0; d_inp1 = src.d_inp1; d_inp2 = src.d_inp2;
+        d_q = src.d_q; d_k_raw = src.d_k_raw; d_v_raw = src.d_v_raw; d_k = src.d_k; d_v = src.d_v; d_r = src.d_r;
+        d_k_dyn = src.d_k_dyn; d_v_dyn = src.d_v_dyn; d_sinks = src.d_sinks; d_gate_attn = src.d_gate_attn; d_rel_table = src.d_rel_table;
+        d_attn_out = src.d_attn_out; d_wo_raw = src.d_wo_raw; d_moe_in = src.d_moe_in; d_moe_raw = src.d_moe_raw; d_h_norm = src.d_h_norm;
+        for (int i = 0; i < 4; ++i) d_taps[i] = src.d_taps[i];
+        d_ctrl_cat = src.d_ctrl_cat; d_ctrl_gate = src.d_ctrl_gate; d_ctrl_gain = src.d_ctrl_gain; d_ctrl_forget = src.d_ctrl_forget;
+        d_x_bf16 = src.d_x_bf16;
+    }
+
+    void use_prefill_arena() {
+        if (!m.d_unembed_arena || in_prefill_arena) return;
+        m.unembed_resident = false;
+        apply_ptrs(pf_ptrs);
+        moe_ws.bind_external(max_batch, pf_moe_base);
+        in_prefill_arena = true;
+    }
+
+    void ensure_decode_ready() {
+        if (!m.d_unembed_arena) return;
+        if (in_prefill_arena) {
+            apply_ptrs(dec_ptrs);
+            moe_ws.unbind_external();
+            in_prefill_arena = false;
+        }
+        m.restore_unembed(st);
+    }
+
+    bool ptr_in_unembed_arena(const void* p) const {
+        if (!m.d_unembed_arena || !p) return false;
+        const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(m.d_unembed_arena);
+        return u >= lo && u < lo + m.unembed_bytes;
+    }
 
     // 48-Visit CUDA Graph cache (keyed by M, is_tree, capture_taps)
     struct GraphKey {
@@ -3371,7 +3555,7 @@ struct InkCudaRunner {
         kv_desc[v].host_cap = 0;
     }
 
-    void init(int slots, int ctx, int chunk, InkKvDtype kvd = InkKvDtype::FP16, int kv_offload = 0) {
+    void init(int slots, int ctx, int chunk, InkKvDtype kvd = InkKvDtype::FP16, int kv_offload = 0, size_t extra_post_reserve = 0, int kv_resident_req = -1) {
         max_slots = std::max(1, slots);
         max_ctx = std::max(64, ctx);
         kv_req_ctx = max_ctx;
@@ -3409,10 +3593,17 @@ struct InkCudaRunner {
         {
             size_t vfree = 0, vtot = 0;
             INK_CK(ink_cuda_mem_info(&vfree, &vtot, m.primary_gpu));
-            tree_cap = (max_slots <= 4 && vfree > (700ull << 20)) ? kInkMaxTree : 16;
+            tree_cap = (max_slots <= 4 && vfree > (700ull << 20)) ? kInkMaxTree
+                     : ((vtot <= (10ull << 30) && m.n_host_experts > 0) ? 8 : 16);
             max_batch = std::max(max_batch, tree_cap);
             const auto& opt5060_r = ink_rtx5060ti_cfg(m.primary_gpu);
-            if (!m.all_sf4_vram) {
+            if (vtot <= (10ull << 30) && m.n_host_experts > 0) {
+                const int cap_b = (m.d_unembed_arena != nullptr) ? 512 : ((vfree < (450ull << 20)) ? 128 : 512);
+                if (max_batch > cap_b) {
+                    max_batch = cap_b;
+                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
+                }
+            } else if (!m.all_sf4_vram) {
                 if (vfree < (2200ull << 20) && max_batch > 512) {
                     max_batch = 512;
                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
@@ -3455,11 +3646,16 @@ struct InkCudaRunner {
             const bool compact_resident = opt5060_r.compact_vram && !m.all_sf4_vram && m.compact_trunk_built && m.n_host_experts == 0 &&
                                           !m.ls_active && !m.ep2_active && max_slots == 1 && kv_dtype != InkKvDtype::FP16 && kv_offload_mode == 0 &&
                                           !ink_elastic_1m_enabled(m.primary_gpu) && !df2_replaces_dspark(m.path) && !(m.man.has_dspark && df2_dspark_selected());
-            const size_t ws_reserve = df2_extra + ((opt5060_r.compact_vram && opt5060_r.compact_kv && m.all_sf4_vram)
-                ? ((size_t)max_batch * (size_t)(520ull << 10) + kCompactWsConstBytes)
-                : compact_resident
-                    ? (strata::core::ink_compact_resident_ws_reserve_bytes(max_batch) + rtx_extra_res)
-                    : (strata::core::ink_runner_ws_reserve_bytes(max_slots, m.man.has_dspark) + (wddm_fl / 2) + rtx_extra_res));
+            const size_t eff_extra = (vfree < (450ull << 20)) ? std::min(extra_post_reserve, (size_t)(24ull << 20)) : extra_post_reserve;
+            const size_t ws_reserve = (vtot <= (10ull << 30) && m.n_host_experts > 0)
+                ? (((max_slots >= 8) ? (1400ull << 20)
+                  : (m.d_unembed_arena != nullptr) ? (92ull << 20)
+                  : ((vfree < (450ull << 20)) ? (206ull << 20) : (456ull << 20))) + eff_extra)
+                : (df2_extra + ((opt5060_r.compact_vram && opt5060_r.compact_kv && m.all_sf4_vram)
+                    ? ((size_t)max_batch * (size_t)(520ull << 10) + kCompactWsConstBytes)
+                    : compact_resident
+                        ? (strata::core::ink_compact_resident_ws_reserve_bytes(max_batch) + rtx_extra_res)
+                        : (strata::core::ink_runner_ws_reserve_bytes(max_slots, m.man.has_dspark) + (wddm_fl / 2) + rtx_extra_res)));
             swa_in_host = (opt5060_r.compact_vram && max_slots >= 16 && !m.ls_active);
             std::memset(swa_pinned, 0, sizeof(swa_pinned));
             n_swa_pinned = 0;
@@ -3467,7 +3663,7 @@ struct InkCudaRunner {
             const size_t avail_glob = (vfree > eff_swa_vram + sconv_bytes + ws_reserve)
                 ? (vfree - eff_swa_vram - sconv_bytes - ws_reserve) : 0u;
             const size_t per_pos_glob = (size_t)std::max(1, n_glob_g0) * max_slots * per_visit_pos
-                                      + (m.man.has_dspark ? (size_t)4096u : 0u);
+                                      + ((vtot <= (10ull << 30) && m.n_host_experts > 0) ? 0u : (m.man.has_dspark ? (size_t)4096u : 0u));
             int vram_fit_ctx = (n_glob_g0 > 0)
                 ? (int)std::min<size_t>((size_t)max_ctx, (avail_glob / std::max<size_t>(1, per_pos_glob)) & ~(size_t)63)
                 : max_ctx;
@@ -3481,7 +3677,6 @@ struct InkCudaRunner {
                 vram_fit_ctx = std::min(max_ctx, c1_init_dev_cap);
             }
 
-            // Check mapped host RAM budget for Host KV Offloading (8 global visits total!)
             const uint64_t host_avail = ink_ram_available_bytes();
             const uint64_t host_os_res = 2ull << 30;
             const size_t per_pos_all_glob = (size_t)8 * max_slots * per_visit_pos;
@@ -3489,10 +3684,6 @@ struct InkCudaRunner {
                 ? (int)std::min<size_t>((size_t)max_ctx, ((size_t)(host_avail - host_os_res) / std::max<size_t>(1, per_pos_all_glob)) & ~(size_t)63)
                 : max_ctx;
 
-            // COMPACT never ends with less than ~128 MiB free (rows lane 11-26): the device K/V is the elastic part of what compact allocates, so when the workspaces, the SWA ring and the
-            // K/V of the floor above would leave less, the K/V that does not fit goes to mapped host memory (the Auto Host KV Offload below). An RTX 5080 (driver 595, CUDA 13.0) ended with
-            // 104 MiB free after the floor's 7680 device tokens and its engine died at the first top-k (ink_cuda_backend.cu:995, "Tree CUDA Graph capture unavailable (err=2)"); an RTX 5070 Ti
-            // with 149 MiB free and the 5060 Ti (140 MiB) ran. 128 MiB gives a margin over the card that failed by 24 MiB and keeps all of the K/V on cards that have the room.
             if ((m.all_sf4_vram || compact_resident) && max_slots == 1 && kv_offload_mode == 0 && host_fit_ctx >= 256) {
                 const double keep = 128.0 * 1048576.0;
                 const double room = (double)vfree - (double)eff_swa_vram - (double)sconv_bytes - (double)ws_reserve - keep;
@@ -3505,7 +3696,18 @@ struct InkCudaRunner {
                 }
             }
             const int eff_kv_offload_mode = swa_in_host ? 1 : kv_offload_mode;
-            if (ink_elastic_1m_enabled(m.primary_gpu) && !m.ls_active) {
+            if (kv_resident_req >= 0) {
+                kv_dev_ctx = std::max(0, std::min(max_ctx, std::min(kv_resident_req, vram_fit_ctx)) & ~63);
+                kv_host_ctx = std::max(0, std::min(max_ctx - kv_dev_ctx, host_fit_ctx));
+                if (kv_dev_ctx + kv_host_ctx < max_ctx) max_ctx = std::max(256, kv_dev_ctx + kv_host_ctx);
+                kv_alloc_ctx = kv_dev_ctx + kv_host_ctx;
+                if (kv_host_ctx > 0) {
+                    std::fprintf(stderr, "[InkCUDA] Global KV tiered: %d tokens VRAM + %d tokens mapped host RAM = %d max_ctx (kv_fmt=%d, %.2f GiB host, %.2f GiB free VRAM)\n",
+                                 kv_dev_ctx, kv_host_ctx, max_ctx, (int)kv_dtype,
+                                 (double)((size_t)kv_host_ctx * per_pos_all_glob) / (1024.0 * 1024.0 * 1024.0),
+                                 (double)vfree / (1024.0 * 1024.0 * 1024.0));
+                }
+            } else if (ink_elastic_1m_enabled(m.primary_gpu) && !m.ls_active) {
                 elastic_kv.plan(m.primary_gpu, max_slots, max_ctx, kv_dtype, vram_fit_ctx, eff_kv_offload_mode,
                                 host_avail, kv_dev_ctx, kv_host_ctx, max_ctx);
                 kv_alloc_ctx = kv_dev_ctx + kv_host_ctx;
@@ -3551,7 +3753,7 @@ struct InkCudaRunner {
                 std::fprintf(stderr, "[InkCUDA] Elastic expert pool (kv_fmt=%d): K/V starts at %d tokens on the card and grows to %d with no host K/V; at most %.2f GiB of the coldest experts leave the card for it (%.2f GiB may)\n",
                              (int)kv_dtype, kv_dev_ctx, max_ctx, (double)need_evict / 1073741824.0, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0);
             } else if (kv_offload_mode == 0 && host_fit_ctx >= 256) {
-                int dev_part = (vram_fit_ctx >= 1024) ? ((vram_fit_ctx * 3 / 4) & ~255) : 0;
+                int dev_part = (vram_fit_ctx >= 512) ? ((vram_fit_ctx * 3 / 4) & ~63) : 0;
                 int host_part = std::min(max_ctx - dev_part, host_fit_ctx);
                 if (dev_part + host_part < max_ctx) {
                     max_ctx = std::max(256, dev_part + host_part);
@@ -3726,17 +3928,26 @@ struct InkCudaRunner {
         }
         INK_CK(cudaSetDevice(m.primary_gpu));
 
+        decode_batch = (m.d_unembed_arena != nullptr) ? std::max(16, std::max(tree_cap, max_slots)) : max_batch;
         const size_t MB = (size_t)max_batch;
+        const size_t DB = (size_t)decode_batch;
+        const int n_blk_alloc = std::min(8, (m.man.c.n_phys + m.man.c.block_size - 1) / m.man.c.block_size + 1);
+        const int n_pre_alloc = std::min(2, std::max(1, (m.man.c.core_start + m.man.c.block_size - 1) / m.man.c.block_size));
+        const int n_bnk_alloc = std::min(4, std::max(1, n_blk_alloc - 1));
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
                                                (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
-        const size_t x_bf16_elems = m.all_sf4_vram
-            ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
-            : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
-        const size_t w_scr_elems = (m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm)
-            ? (64ull * 64ull)
+        const size_t x_bf16_elems = (m.sm_cc < 70)
+            ? std::max<size_t>(64 * 64, (MB * kInkQDim + 1) / 2)
             : (m.all_sf4_vram
-                ? ((size_t)kInkQDim * kInkHidden)
-                : ((size_t)kInkDsparkInter * kInkHidden));
+                ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
+                : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden))));
+        w_scratch_elems = (m.sm_cc < 70 && m.n_host_experts > 0)
+            ? (4ull << 20)
+            : ((m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm)
+                ? (64ull * 64ull)
+                : (m.all_sf4_vram
+                    ? ((size_t)kInkQDim * kInkHidden)
+                    : ((size_t)kInkDsparkInter * kInkHidden)));
         const size_t mpad = (size_t)((max_batch + 7) / 8) * 8;
         const bool skip_bf16_screen = m.all_sf4_vram && (m.tinfo("model.llm.unembed.weight").fmt == FMT_Q8ROW);
 
@@ -3755,44 +3966,58 @@ struct InkCudaRunner {
                 act_slab_off += (bytes + 255ull) & ~255ull;
                 if (pass == 1) ptr = reinterpret_cast<T*>(d_act_slab + o);
             };
-            al(d_cur, MB * kInkHidden);
-            al(d_res, MB * kInkHidden);
-            al(d_prelude, MB * kInkHidden);
-            al(d_bank_out, MB * kInkHidden);
-            for (int i = 0; i < 8; ++i) al(d_blocks[i], MB * kInkHidden);
-            for (int i = 0; i < 2; ++i) al(d_prelude_blocks[i], MB * kInkHidden);
-            for (int i = 0; i < 4; ++i) al(d_bank[i], MB * kInkHidden);
-            al(d_mixed, 4 * MB * kInkHidden);
-            al(d_msgs, 4 * MB * kInkHidden);
-            al(d_inp0, MB * kInkHidden);
-            al(d_inp1, MB * kInkHidden);
-            al(d_inp2, MB * kInkHidden);
-            al(d_q, MB * kInkQDim);
-            al(d_k_raw, MB * kInkKVDim);
-            al(d_v_raw, MB * kInkKVDim);
-            al(d_k, MB * kInkKVDim);
-            al(d_v, MB * kInkKVDim);
-            al(d_r, MB * kInkHeads * kInkDRel);
-            al(d_k_dyn, MB * kInkKVHeads * 4);
-            al(d_v_dyn, MB * kInkKVHeads * 4);
-            al(d_sinks, MB * kInkHeads);
-            al(d_gate_attn, MB * kInkQDim);
-            al(d_rel_table, ((m.fp8_trunk.ready && !m.ls_active && max_slots == 1) ? 32ull : MB) * kInkHeads * (kInkRelExtent + 1));
-            al(d_attn_out, MB * kInkQDim);
-            al(d_wo_raw, MB * kInkHidden);
-            al(d_wo_conv, MB * kInkHidden);
-            al(d_moe_in, MB * kInkHidden);
-            al(d_moe_raw, MB * kInkHidden);
-            al(d_moe_conv, MB * kInkHidden);
-            al(d_h_norm, MB * kInkHidden);
+            al(d_cur, DB * kInkHidden);
+            if (m.d_unembed_arena == nullptr) al(d_res, DB * kInkHidden); else if (pass == 1) d_res = nullptr;
+            al(d_prelude, DB * kInkHidden);
+            al(d_bank_out, DB * kInkHidden);
+            for (int i = 0; i < (m.d_unembed_arena ? n_blk_alloc : 8); ++i) al(d_blocks[i], DB * kInkHidden);
+            for (int i = 0; i < (m.d_unembed_arena ? n_pre_alloc : 2); ++i) al(d_prelude_blocks[i], DB * kInkHidden);
+            for (int i = 0; i < (m.d_unembed_arena ? n_bnk_alloc : 4); ++i) al(d_bank[i], DB * kInkHidden);
+            al(d_mixed, (m.d_unembed_arena ? 3 : 4) * DB * kInkHidden);
+            al(d_msgs, 4 * DB * kInkHidden);
+            al(d_inp0, DB * kInkHidden);
+            al(d_inp1, DB * kInkHidden);
+            al(d_inp2, DB * kInkHidden);
+            al(d_q, DB * kInkQDim);
+            al(d_k_raw, DB * kInkKVDim);
+            al(d_v_raw, DB * kInkKVDim);
+            al(d_k, DB * kInkKVDim);
+            al(d_v, DB * kInkKVDim);
+            al(d_r, DB * kInkHeads * kInkDRel);
+            al(d_k_dyn, DB * kInkKVHeads * 4);
+            al(d_v_dyn, DB * kInkKVHeads * 4);
+            al(d_sinks, DB * kInkHeads);
+            al(d_gate_attn, DB * kInkQDim);
+            al(d_rel_table, ((m.fp8_trunk.ready && !m.ls_active && max_slots == 1) ? 32ull : DB) * kInkHeads * (kInkRelExtent + 1));
+            al(d_attn_out, DB * kInkQDim);
+            al(d_moe_in, DB * kInkHidden);
+            if (m.d_unembed_arena == nullptr) {
+                al(d_wo_raw, DB * kInkHidden);
+                al(d_wo_conv, DB * kInkHidden);
+                al(d_moe_raw, DB * kInkHidden);
+                al(d_moe_conv, DB * kInkHidden);
+                al(d_h_norm, DB * kInkHidden);
+            } else if (pass == 1) {
+                d_wo_conv = nullptr;
+                d_moe_conv = nullptr;
+            }
             for (int i = 0; i < 4; ++i) {
-                al(d_taps[i], MB * kInkHidden);
+                al(d_taps[i], DB * kInkHidden);
                 al(d_taps_compact[i], (size_t)tree_cap * kInkHidden);
             }
-            al(d_ctrl_cat, (m.fp8_trunk.ready ? 48ull : (m.all_sf4_vram ? std::max<size_t>(48ull, MB) : (3ull * MB))) * 2 * kInkHidden);
-            al(d_ctrl_gate, 3ull * MB * kInkGateRank);
-            al(d_ctrl_gain, m.all_sf4_vram ? std::max<size_t>(6144ull, MB * 64ull) : (MB * kInkHidden));
-            al(d_ctrl_forget, m.all_sf4_vram ? std::max<size_t>(6144ull, MB * 64ull) : (MB * kInkHidden));
+            const size_t ctrl_m = (m.d_unembed_arena != nullptr)
+                ? std::max<size_t>(3ull * 16, DB)
+                : (m.fp8_trunk.ready ? 48ull : (m.all_sf4_vram ? std::max<size_t>(48ull, DB) : (3ull * DB)));
+            al(d_ctrl_cat, ctrl_m * 2 * kInkHidden);
+            al(d_ctrl_gate, (m.d_unembed_arena ? ctrl_m : (3ull * DB)) * kInkGateRank);
+            al(d_ctrl_gain, m.all_sf4_vram ? std::max<size_t>(6144ull, DB * 64ull) : (DB * kInkHidden));
+            al(d_ctrl_forget, m.all_sf4_vram ? std::max<size_t>(6144ull, DB * 64ull) : (DB * kInkHidden));
+            if (m.d_unembed_arena != nullptr && pass == 1) {
+                // Non-overlapping lifetime aliases (zero extra VRAM, freed via d_ctrl_gain / d_ctrl_forget only!)
+                d_wo_raw  = d_ctrl_gain;
+                d_moe_raw = d_ctrl_gain;
+                d_h_norm  = d_ctrl_forget;
+            }
             al(d_attn_pm, sp_cap * kInkHeads);
             al(d_attn_pl, sp_cap * kInkHeads);
             al(d_attn_po, sp_cap * kInkHeads * kInkHeadDim);
@@ -3805,12 +4030,15 @@ struct InkCudaRunner {
             al(d_sconv_pool_arr, kInkVisits);
             al(d_acc_path, kInkMaxTree);
             al(d_x_bf16, x_bf16_elems);
-            al(d_w_scratch, w_scr_elems);
+            al(d_w_scratch, w_scratch_elems);
             al(d_xq8, mpad * kInkQDim);
             al(d_xs8, mpad * (kInkQDim / 32));
             if (!skip_bf16_screen) {
                 const size_t dot_cols = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) ? (size_t)rtx5090::kBspecV8 : (size_t)kInkVocabUnpad;
-                al(d_dot_hat, (size_t)screen_cap * dot_cols);
+                const size_t dot_hat_elems = m.unembed_screen.ready
+                    ? ((size_t)screen_cap * dot_cols)
+                    : ((size_t)std::max(16, tree_cap) * 2ull * ((kInkVocabUnpad + 31) / 32));
+                al(d_dot_hat, dot_hat_elems);
                 al(d_h_norm2, (size_t)screen_cap);
                 al(d_max_lb, (size_t)screen_cap);
                 al(d_cand_ids, (size_t)screen_cap * 4096);
@@ -3866,9 +4094,89 @@ struct InkCudaRunner {
         meta_ring_idx = 0;
         h_meta_pin  = halloc_pinned<int32_t>(64ull * meta_ring_stride);
 
+        bool any_sf4_mx8 = false, any_mx8 = false;
+        for (int il = 0; il < m.man.c.n_phys; ++il) {
+            if (m.moe_info[il].has_sf4 || m.moe_info[il].has_mx8) any_sf4_mx8 = true;
+            if (m.moe_info[il].has_mx8) any_mx8 = true;
+        }
         moe_ws.sm120_tc_smallm = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm;
         moe_ws.sm120_dev = m.primary_gpu;
-        moe_ws.alloc(max_batch, m.all_sf4_vram && moe_ws.sm120_tc_smallm);
+        moe_ws.alloc(decode_batch, m.all_sf4_vram && moe_ws.sm120_tc_smallm, (m.sm_cc < 70) ? any_mx8 : any_sf4_mx8);
+        snapshot_to(dec_ptrs);
+
+        // When d_unembed_arena is active (8 GiB SQ-15), carve the entire M=max_batch prefill workspace
+        // (activations + MoE workspace + Pascal FP32 Flash-cuBLAS attention) inside d_unembed_arena (~333 MiB <= 360 MiB)!
+        if (m.d_unembed_arena != nullptr) {
+            auto carve_arena = [&](int pm) -> size_t {
+                const size_t PM = (size_t)pm;
+                size_t off = 0;
+                auto bump = [&](size_t bytes) -> uint8_t* {
+                    off = (off + 255ull) & ~255ull;
+                    uint8_t* p = m.d_unembed_arena + off;
+                    off += bytes;
+                    return p;
+                };
+                pf_ptrs = {};
+                pf_ptrs.d_cur      = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_prelude  = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_bank_out = (float*)bump(PM * kInkHidden * 4);
+                for (int i = 0; i < n_blk_alloc; ++i) pf_ptrs.d_blocks[i]         = (float*)bump(PM * kInkHidden * 4);
+                for (int i = 0; i < n_pre_alloc; ++i) pf_ptrs.d_prelude_blocks[i] = (float*)bump(PM * kInkHidden * 4);
+                for (int i = 0; i < n_bnk_alloc; ++i) pf_ptrs.d_bank[i]           = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_mixed     = (float*)bump(3 * PM * kInkHidden * 4);
+                pf_ptrs.d_msgs      = (float*)bump(4 * PM * kInkHidden * 4);
+                pf_ptrs.d_inp0      = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_inp1      = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_inp2      = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_q         = (float*)bump(PM * kInkQDim * 4);
+                pf_ptrs.d_k_raw     = (float*)bump(PM * kInkKVDim * 4);
+                pf_ptrs.d_v_raw     = (float*)bump(PM * kInkKVDim * 4);
+                pf_ptrs.d_k         = (float*)bump(PM * kInkKVDim * 4);
+                pf_ptrs.d_v         = (float*)bump(PM * kInkKVDim * 4);
+                pf_ptrs.d_r         = (float*)bump(PM * kInkHeads * kInkDRel * 4);
+                pf_ptrs.d_k_dyn     = (float*)bump(PM * kInkKVHeads * 4 * 4);
+                pf_ptrs.d_v_dyn     = (float*)bump(PM * kInkKVHeads * 4 * 4);
+                pf_ptrs.d_sinks     = (float*)bump(PM * kInkHeads * 4);
+                pf_ptrs.d_gate_attn = (float*)bump(PM * kInkQDim * 4);
+                pf_ptrs.d_rel_table = (float*)bump(PM * kInkHeads * (kInkRelExtent + 1) * 4);
+                pf_ptrs.d_attn_out  = (float*)bump(PM * kInkQDim * 4);
+                pf_ptrs.d_moe_in    = (float*)bump(PM * kInkHidden * 4);
+                for (int i = 0; i < 4; ++i) pf_ptrs.d_taps[i] = (float*)bump(PM * kInkHidden * 4);
+                const size_t pf_ctrl_m = std::max<size_t>(3ull * 16, PM);
+                pf_ptrs.d_ctrl_cat    = (float*)bump(pf_ctrl_m * 2 * kInkHidden * 4);
+                pf_ptrs.d_ctrl_gate   = (float*)bump(pf_ctrl_m * kInkGateRank * 4);
+                pf_ptrs.d_ctrl_gain   = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_ctrl_forget = (float*)bump(PM * kInkHidden * 4);
+                pf_ptrs.d_wo_raw  = pf_ptrs.d_ctrl_gain;
+                pf_ptrs.d_moe_raw = pf_ptrs.d_ctrl_gain;
+                pf_ptrs.d_h_norm  = pf_ptrs.d_ctrl_forget;
+                const size_t pf_x_elems = (m.sm_cc < 70)
+                    ? std::max<size_t>(64 * 64, (PM * kInkQDim + 1) / 2)
+                    : (PM * std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
+                pf_ptrs.d_x_bf16 = (__nv_bfloat16*)bump(pf_x_elems * sizeof(__nv_bfloat16));
+                pf_moe_base = bump(InkMoeWorkspace::external_bytes_needed(pm));
+                constexpr int K_TILE = 1024;
+                constexpr int Q_CH   = 128;
+                d_pf32_q = (float*)bump((size_t)kInkHeads * PM * kInkHeadDim * 4);
+                d_pf32_k = (float*)bump((size_t)kInkKVHeads * K_TILE * kInkHeadDim * 4);
+                d_pf32_v = (float*)bump((size_t)kInkKVHeads * K_TILE * kInkHeadDim * 4);
+                d_pf32_s = (float*)bump((size_t)kInkKVHeads * Q_CH * K_TILE * 4);
+                d_pf32_o = (float*)bump((size_t)kInkHeads * PM * kInkHeadDim * 4);
+                d_pf32_m = (float*)bump((size_t)kInkHeads * PM * 4);
+                d_pf32_l = (float*)bump((size_t)kInkHeads * PM * 4);
+                return off;
+            };
+            size_t need = carve_arena(max_batch);
+            while (need > m.unembed_bytes && max_batch > 128) {
+                max_batch = std::max(128, max_batch - 64);
+                need = carve_arena(max_batch);
+            }
+            pf32_m_cap = max_batch;
+            pf32_in_arena = true;
+            std::fprintf(stderr, "[InkCUDA] Unembed-swap prefill arena active: M=%d (%.1f / %.1f MiB inside d_unembed_arena, decode_batch=%d)\n",
+                         max_batch, (double)need / (1024.0 * 1024.0), (double)m.unembed_bytes / (1024.0 * 1024.0), decode_batch);
+        }
+
         // Opt-in RTX 5090 pre-packed fused BF16 QKV+R+Gate & BF16 Loop Controllers (OFF by default!)
         if (rtx5090::pf_attn_on() && !m.ls_active) {
             constexpr size_t kRelElems = (size_t)kInkRelExtent * (kInkDRel / 2); // 1024 * 8 half2
@@ -4692,9 +5000,9 @@ struct InkCudaRunner {
                 }
             }
         } else {
-            const size_t cap = m.all_sf4_vram
-                ? ((size_t)kInkQDim * kInkHidden)
-                : ((size_t)kInkDsparkInter * kInkHidden);
+            // Pascal (sm_60 / sm_61): exact IEEE FP32 cuBLAS SGEMM (full 11 TFLOPS on GTX 1080 Ti!)
+            // Non-overlapping staging inside d_w_scratch: float[0..cap/3) vs bf16[2*(cap/3)..cap)
+            const size_t cap = w_scratch_elems;
             const size_t max_elems = cap / 3;
             float* w_f32 = reinterpret_cast<float*>(d_w_scratch);
             if (w_is_scratch) {
@@ -4870,7 +5178,7 @@ struct InkCudaRunner {
         const auto& ti = m.tinfo(tname);
         const int N = N_override > 0 ? N_override : (int)ti.rows();
         const int K = (int)ti.cols();
-        const uint8_t* W = m.trunk_ptr_stage(cur_stage, tname);
+        const uint8_t* W = (tname == "model.llm.unembed.weight") ? m.unembed_ptr() : m.trunk_ptr_stage(cur_stage, tname);
         const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
         const bool cur_attn_fp16 = m.ls_active ? m.stage_trunk_attn_fp16[cur_stage] : m.trunk_attn_fp16;
 
@@ -4952,7 +5260,7 @@ struct InkCudaRunner {
             const bool sm120_i8 = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm && cur_cc >= 120 && (M_pad <= i8_m_cap);
             if (M > 16 && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) {
                 int8_t* x_i8 = reinterpret_cast<int8_t*>(d_x_bf16);
-                float*  x_sc = d_ctrl_gain;
+                float*  x_sc = d_ctrl_cat;  // [max_batch * 4608] -> never aliases Y (d_wo_raw/d_moe_raw/d_h_norm)!
                 if (!reuse_x_bf16) {
                     k_ink_quant_x_row_i8<<<M, 256, 0, st>>>(X, x_i8, x_sc, M, K);
                     if (M_pad > M) {
@@ -4975,9 +5283,7 @@ struct InkCudaRunner {
                     reinterpret_cast<int32_t*>(Y), Y, w_sc, x_sc, M, N);
                 return;
             }
-            const size_t cap = m.all_sf4_vram
-                ? ((size_t)kInkQDim * kInkHidden)
-                : ((size_t)kInkDsparkInter * kInkHidden);
+            const size_t cap = w_scratch_elems;
             const size_t max_tile = (cur_cc < 70) ? (cap / 3) : cap;
             if (M <= 16) {
                 InkMultiProj mp{};
@@ -5029,13 +5335,56 @@ struct InkCudaRunner {
                 gemm_bf16_compat(w_dst, X, Y, M, N, K, N, reuse_x_bf16, true);
             }
         } else {
-            const size_t cap = m.all_sf4_vram
-                ? ((size_t)kInkQDim * kInkHidden)
-                : ((size_t)kInkDsparkInter * kInkHidden);
-            const size_t max_tile = (cur_cc < 70) ? (cap / 3) : cap;
-            const int tile_n = std::min(N, (int)(max_tile / (size_t)K));
+            // S5_K / S6_K / S8_K dense trunk tensor:
+            // On sm_61 / sm_75+, M <= 16 uses direct 4-lane dp4a_i8 GEMV (16x less VRAM traffic on unembed & DSpark)!
+            if (M <= 16 && (cur_cc == 61 || cur_cc >= 75) && (K % 256) == 0 &&
+                (ti.fmt == FMT_S5_K || ti.fmt == FMT_S6_K || ti.fmt == FMT_S8_K) &&
+                (size_t)M * (K / 64) <= (size_t)moe_ws.cap_M * (kInkHidden / 64)) {
+                const int nblk = M * (K / 64);
+                k_ink_quant_q8_1<<<(nblk + 7) / 8, 256, 0, st>>>(X, moe_ws.xq_sk, M, K);
+                const int grid = (N + 31) / 32;
+                if (ti.fmt == FMT_S5_K) {
+                    if (M == 1)      k_ink_gemv_sk_dp4a<FMT_S5_K, 1><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else if (M <= 4) k_ink_gemv_sk_dp4a<FMT_S5_K, 4><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else if (M <= 8) k_ink_gemv_sk_dp4a<FMT_S5_K, 8><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else             k_ink_gemv_sk_dp4a<FMT_S5_K, 16><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                } else if (ti.fmt == FMT_S6_K) {
+                    if (M == 1)      k_ink_gemv_sk_dp4a<FMT_S6_K, 1><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else if (M <= 4) k_ink_gemv_sk_dp4a<FMT_S6_K, 4><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else if (M <= 8) k_ink_gemv_sk_dp4a<FMT_S6_K, 8><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else             k_ink_gemv_sk_dp4a<FMT_S6_K, 16><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                } else {
+                    if (M == 1)      k_ink_gemv_sk_dp4a<FMT_S8_K, 1><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else if (M <= 4) k_ink_gemv_sk_dp4a<FMT_S8_K, 4><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else if (M <= 8) k_ink_gemv_sk_dp4a<FMT_S8_K, 8><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                    else             k_ink_gemv_sk_dp4a<FMT_S8_K, 16><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, Y, M, N, K);
+                }
+                return;
+            }
+            // M > 16 on Pascal sm_60/61: dequant S_K directly to FP32 (skips BF16 write+read round-trip!)
+            const size_t cap = w_scratch_elems;
             const size_t row_b = (size_t)(K / 256) * ink_sb_bytes(ti.fmt);
-            __nv_bfloat16* w_dst = (cur_cc < 70) ? (d_w_scratch + 2 * (cap / 3)) : d_w_scratch;
+            if (cur_cc < 70) {
+                const size_t max_tile = cap / 2;
+                const int tile_n = std::min(N, (int)(max_tile / (size_t)K));
+                float* w_f32 = reinterpret_cast<float*>(d_w_scratch);
+                const float alpha = 1.0f, beta = 0.0f;
+                for (int n0 = 0; n0 < N; n0 += tile_n) {
+                    const int nt = std::min(tile_n, N - n0);
+                    dim3 dg((K + 255) / 256, nt);
+                    const uint8_t* Wsub = W + (size_t)n0 * row_b;
+                    if (ti.fmt == FMT_S5_K)      k_ink_sk_to_f32<FMT_S5_K><<<dg, 256, 0, st>>>(Wsub, w_f32, nt, K);
+                    else if (ti.fmt == FMT_S6_K) k_ink_sk_to_f32<FMT_S6_K><<<dg, 256, 0, st>>>(Wsub, w_f32, nt, K);
+                    else                         k_ink_sk_to_f32<FMT_S8_K><<<dg, 256, 0, st>>>(Wsub, w_f32, nt, K);
+                    INK_CUBLAS_CK(cublasSgemm(
+                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        nt, M, K, &alpha, w_f32, K, X, K, &beta, Y + n0, N));
+                }
+                return;
+            }
+            // Volta+ (sm_70+): dequant tile -> BF16 -> cuBLAS Tensor Core GEMM
+            const int tile_n = std::min(N, (int)(cap / (size_t)K));
+            __nv_bfloat16* w_dst = d_w_scratch;
             for (int n0 = 0; n0 < N; n0 += tile_n) {
                 const int nt = std::min(tile_n, N - n0);
                 dim3 dg((K + 255) / 256, nt);
@@ -5057,6 +5406,13 @@ struct InkCudaRunner {
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         fr(d_pf_q); fr(d_pf_k); fr(d_pf_v); fr(d_pf_p);
         fr(d_pf_s); fr(d_pf_o); fr(d_pf_ot); fr(d_pf_m); fr(d_pf_l);
+        if (!pf32_in_arena) {
+            fr(d_pf32_q); fr(d_pf32_k); fr(d_pf32_v); fr(d_pf32_s); fr(d_pf32_o); fr(d_pf32_m); fr(d_pf32_l);
+        } else {
+            d_pf32_q = d_pf32_k = d_pf32_v = d_pf32_s = d_pf32_o = d_pf32_m = d_pf32_l = nullptr;
+            pf32_in_arena = false;
+        }
+        pf32_m_cap = 0;
         pf_kv_cap = 0;
         const size_t q_b  = (size_t)kInkHeads * max_batch * kInkHeadDim * sizeof(__nv_bfloat16);
         const size_t kv_b = (size_t)kInkHeads * kInkPfKvTile * kInkHeadDim * sizeof(__nv_bfloat16);
@@ -5118,6 +5474,33 @@ struct InkCudaRunner {
             return false;
         }
         pf_kv_cap = kInkPfKvTile;
+        return true;
+    }
+
+    bool ensure_pf_attn_f32(int M_need) {
+        constexpr int K_TILE = 1024;
+        constexpr int Q_CH   = 128;
+        if (pf32_in_arena) return in_prefill_arena && M_need <= pf32_m_cap && d_pf32_q != nullptr;
+        if (M_need <= pf32_m_cap && d_pf32_q) return true;
+        size_t vf = 0, vt = 0;
+        INK_CK(cudaMemGetInfo(&vf, &vt));
+        const int cap_m = std::max(M_need, max_batch);
+        const size_t need = ((size_t)2 * kInkHeads * cap_m * kInkHeadDim
+                           + (size_t)2 * kInkKVHeads * K_TILE * kInkHeadDim
+                           + (size_t)kInkKVHeads * Q_CH * K_TILE
+                           + (size_t)2 * kInkHeads * cap_m) * sizeof(float);
+        if (vf < need + (16ull << 20)) return false;
+        INK_CK(cudaStreamSynchronize(st));
+        auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        fr(d_pf32_q); fr(d_pf32_k); fr(d_pf32_v); fr(d_pf32_s); fr(d_pf32_o); fr(d_pf32_m); fr(d_pf32_l);
+        pf32_m_cap = cap_m;
+        d_pf32_q = dalloc<float>((size_t)kInkHeads * pf32_m_cap * kInkHeadDim);
+        d_pf32_k = dalloc<float>((size_t)kInkKVHeads * K_TILE * kInkHeadDim);
+        d_pf32_v = dalloc<float>((size_t)kInkKVHeads * K_TILE * kInkHeadDim);
+        d_pf32_s = dalloc<float>((size_t)kInkKVHeads * Q_CH * K_TILE);
+        d_pf32_o = dalloc<float>((size_t)kInkHeads * pf32_m_cap * kInkHeadDim);
+        d_pf32_m = dalloc<float>((size_t)kInkHeads * pf32_m_cap);
+        d_pf32_l = dalloc<float>((size_t)kInkHeads * pf32_m_cap);
         return true;
     }
 
@@ -5934,6 +6317,18 @@ struct InkCudaRunner {
                         kv_desc[visit], nullptr, slot0, d_pos,
                         d_k, d_v, d_tree_anc32, d_tree_dep,
                         p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                } else if (mode == 2 && !is_swa && M > 1 && M <= 16 && !want_wo_h2 && cur_cc < 80) {
+                    n_sp = kInkAttnSplits;
+                    dim3 gsp_t(kInkKVHeads, kInkAttnSplits);
+                    if (M <= 8) {
+                        k_ink_flash_gqa_splitk_tree<3><<<gsp_t, 256, 0, st>>>(
+                            d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos,
+                            d_k, d_v, d_tree_anc, d_tree_dep, d_attn_pm, d_attn_pl, d_attn_po, M);
+                    } else {
+                        k_ink_flash_gqa_splitk_tree<6><<<gsp_t, 256, 0, st>>>(
+                            d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos,
+                            d_k, d_v, d_tree_anc, d_tree_dep, d_attn_pm, d_attn_pl, d_attn_po, M);
+                    }
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
                     if (!(mode == 2 && ink_launch_splitk_shared(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_k, d_v,
@@ -6072,6 +6467,49 @@ struct InkCudaRunner {
                         }
                     }
                 }
+            } else if (mode == 0 && M >= 64 && m.sm_cc == 61 && !t2_attn && ensure_pf_attn_f32(M)) {
+                // Pascal sm_61 Tiled FP32 Flash-cuBLAS Prefill Attention (6.5 TFLOPS, 24 MiB fixed VRAM up to 262K ctx!)
+                constexpr int K_TILE = 1024;
+                constexpr int Q_CH   = 128;
+                const int k_start = is_swa ? std::max(0, p0_val - kInkSwaWin + 1) : 0;
+                const int k_end   = p0_val + M;
+                const float sc_qk = 0.08838834764831845f;
+                const float one = 1.0f, zero = 0.0f;
+                k_ink_pf32_pack_q<<<dim3(kInkHeads, M), 128, 0, st>>>(
+                    d_q, d_sinks, d_pf32_q, d_pf32_o, d_pf32_m, d_pf32_l, M);
+                for (int k0 = k_start; k0 < k_end; k0 += K_TILE) {
+                    const int Kt = std::min(K_TILE, k_end - k0);
+                    k_ink_pf32_pack_kv<<<dim3(kInkKVHeads, Kt), 128, 0, st>>>(
+                        kv_desc[visit], slot0, k0, Kt, d_pf32_k, d_pf32_v);
+                    for (int q0 = 0; q0 < M; q0 += Q_CH) {
+                        const int C = std::min(Q_CH, M - q0);
+                        // Skip upper-triangular causal tiles and out-of-window SWA tiles
+                        if (p0_val + q0 + C - 1 < k0) continue;
+                        if (is_swa && (p0_val + q0) - (k0 + Kt - 1) >= kInkSwaWin) continue;
+                        for (int g = 0; g < 3; ++g) {
+                            const size_t q_off = ((size_t)(g * kInkKVHeads) * M + q0) * kInkHeadDim;
+                            INK_CUBLAS_CK(cublasSgemmStridedBatched(
+                                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                Kt, C, kInkHeadDim, &sc_qk,
+                                d_pf32_k, kInkHeadDim, (long long)Kt * kInkHeadDim,
+                                d_pf32_q + q_off, kInkHeadDim, (long long)M * kInkHeadDim,
+                                &zero, d_pf32_s, Kt, (long long)C * Kt,
+                                kInkKVHeads));
+                            k_ink_pf32_online_softmax_rescale<<<dim3(C, kInkKVHeads), 256, 0, st>>>(
+                                d_pf32_s, d_rel_table, d_pf32_m, d_pf32_l, d_pf32_o,
+                                g, q0, C, k0, Kt, p0_val, M, is_swa);
+                            INK_CUBLAS_CK(cublasSgemmStridedBatched(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                kInkHeadDim, C, Kt, &one,
+                                d_pf32_v, kInkHeadDim, (long long)Kt * kInkHeadDim,
+                                d_pf32_s, Kt, (long long)C * Kt,
+                                &one, d_pf32_o + q_off, kInkHeadDim, (long long)M * kInkHeadDim,
+                                kInkKVHeads));
+                        }
+                    }
+                }
+                k_ink_pf32_finish_o_gate<<<dim3(kInkHeads, M), 128, 0, st>>>(
+                    d_pf32_o, d_pf32_l, d_gate_attn, d_attn_out, M);
             } else if (!is_swa && elastic_kv.tier2_active_for_pos(cur_max_pos)) {
                 elastic_kv.run_global_decode_attn_3tier(
                     visit, kv_desc[visit], slot0, (mode == 1) ? d_slots : nullptr,
@@ -6482,45 +6920,86 @@ struct InkCudaRunner {
         }
 
         // 2. Looped Core: physical layers 6..17 x 3 passes (visits 6..41)
+        //    When Prelude/Coda spill to host RAM but all Core layers are 100% VRAM-resident, capture the
+        //    entire 36-visit Core into a reusable CUDA Graph (~700 launches -> 1 cudaGraphLaunch)!
         const int n_passes = (max_passes_override > 0 && max_passes_override < m.man.c.num_passes)
                                  ? max_passes_override
                                  : m.man.c.num_passes;
-        int n_bank = 0;
-        for (int pass = 0; pass < n_passes; ++pass) {
-            if (pass > 0) {
-                if (m.ls_active && cur_stage != 0) {
-                    switch_stage_handoff(0, M, mode, n_blocks, block_ptrs, nullptr, 0);
-                }
-                n_bank = n_blocks - (n_pre_blk + 1);
-                for (int b = 0; b < n_bank; ++b) {
-                    INK_CK(cudaMemcpyAsync(d_bank[b], block_ptrs[n_pre_blk + 1 + b], blk_bytes, cudaMemcpyDeviceToDevice, st));
-                }
-                if (pf_bf16_res) {
-                    k_ink_f32_to_bf16<<<((n_hid + 3) / 4 + 255) / 256, 256, 0, st>>>(d_cur, reinterpret_cast<__nv_bfloat16*>(d_bank_out), n_hid);
-                } else {
-                    INK_CK(cudaMemcpyAsync(d_bank_out, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
-                }
-                INK_CK(cudaMemcpyAsync(d_cur, d_prelude, n_hid * 4, cudaMemcpyDeviceToDevice, st));
-                n_blocks = n_pre_blk;
-                for (int b = 0; b < n_pre_blk; ++b) {
-                    INK_CK(cudaMemcpyAsync(d_blocks[b], d_prelude_blocks[b], blk_bytes, cudaMemcpyDeviceToDevice, st));
-                    block_ptrs[b] = d_blocks[b];
-                }
-            }
-            DepthStatePtrs bst{};
-            if (pass > 0) {
-                for (int b = 0; b < n_bank; ++b) bst.p[b] = d_bank[b];
-                bst.p[n_bank] = d_bank_out;
-                bst.count = n_bank + 1;
-            }
+        bool core_all_vram = !m.ls_active;
+        if (core_all_vram) {
             for (int ip = m.man.c.core_start; ip < m.man.c.core_end; ++ip) {
-                if (m.ls_active && m.layer_owner[ip] != cur_stage) {
-                    switch_stage_handoff(m.layer_owner[ip], M, mode, n_blocks, block_ptrs, (pass > 0) ? &bst : nullptr, n_bank);
-                }
-                maybe_tap(visit, d_cur);
-                run_visit(visit, ip, (pass > 0) ? &bst : nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, pf_bf16_res);
-                ++visit;
+                if (m.layer_has_host[ip]) { core_all_vram = false; break; }
             }
+        }
+        const bool use_core_graph = (use_cuda_graph && !swa_in_host && !elastic_kv.needs_eager_for_pos(cur_max_pos) &&
+                                     !prof_enabled && !pf_bf16_res && core_all_vram &&
+                                     m.n_host_experts > 0 && max_passes_override == 0 && slot0 == 0 &&
+                                     (mode == 2 || (mode == 0 && M == 1)));
+        auto emit_core_36 = [&]() {
+            int n_bank = 0;
+            for (int pass = 0; pass < n_passes; ++pass) {
+                if (pass > 0) {
+                    if (m.ls_active && cur_stage != 0) {
+                        switch_stage_handoff(0, M, mode, n_blocks, block_ptrs, nullptr, 0);
+                    }
+                    n_bank = n_blocks - (n_pre_blk + 1);
+                    for (int b = 0; b < n_bank; ++b) {
+                        INK_CK(cudaMemcpyAsync(d_bank[b], block_ptrs[n_pre_blk + 1 + b], blk_bytes, cudaMemcpyDeviceToDevice, st));
+                    }
+                    if (pf_bf16_res) {
+                        k_ink_f32_to_bf16<<<((n_hid + 3) / 4 + 255) / 256, 256, 0, st>>>(d_cur, reinterpret_cast<__nv_bfloat16*>(d_bank_out), n_hid);
+                    } else {
+                        INK_CK(cudaMemcpyAsync(d_bank_out, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                    }
+                    INK_CK(cudaMemcpyAsync(d_cur, d_prelude, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                    n_blocks = n_pre_blk;
+                    for (int b = 0; b < n_pre_blk; ++b) {
+                        INK_CK(cudaMemcpyAsync(d_blocks[b], d_prelude_blocks[b], blk_bytes, cudaMemcpyDeviceToDevice, st));
+                        block_ptrs[b] = d_blocks[b];
+                    }
+                }
+                DepthStatePtrs bst{};
+                if (pass > 0) {
+                    for (int b = 0; b < n_bank; ++b) bst.p[b] = d_bank[b];
+                    bst.p[n_bank] = d_bank_out;
+                    bst.count = n_bank + 1;
+                }
+                for (int ip = m.man.c.core_start; ip < m.man.c.core_end; ++ip) {
+                    if (m.ls_active && m.layer_owner[ip] != cur_stage) {
+                        switch_stage_handoff(m.layer_owner[ip], M, mode, n_blocks, block_ptrs, (pass > 0) ? &bst : nullptr, n_bank);
+                    }
+                    maybe_tap(visit, d_cur);
+                    run_visit(visit, ip, (pass > 0) ? &bst : nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, pf_bf16_res);
+                    ++visit;
+                }
+            }
+        };
+        if (use_core_graph) {
+            GraphKey key{M, 20 + mode, want_taps ? 1 : 0, (int)kv_dtype};
+            cudaGraphExec_t exec = nullptr;
+            for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
+            if (!exec) {
+                cudaGraph_t gr = nullptr;
+                INK_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                emit_core_36();
+                INK_CK(cudaStreamEndCapture(st, &gr));
+                INK_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
+                INK_CK(cudaGraphDestroy(gr));
+                graph_cache.push_back({key, exec});
+            } else {
+                // Advance host-side n_blocks / block_ptrs deterministically to match end of pass n_passes-1
+                n_blocks = n_pre_blk;
+                for (int b = 0; b < n_pre_blk; ++b) block_ptrs[b] = d_blocks[b];
+                for (int ip = m.man.c.core_start; ip < m.man.c.core_end; ++ip) {
+                    if (ip % m.man.c.block_size == 0) {
+                        block_ptrs[n_blocks] = d_blocks[n_blocks];
+                        ++n_blocks;
+                    }
+                }
+            }
+            INK_CK(cudaGraphLaunch(exec, st));
+        } else {
+            emit_core_36();
         }
 
         // 3. Coda: physical layers 18..23 (visits 42..47)
@@ -7379,6 +7858,11 @@ struct InkCudaRunner {
     // ---- Launch Full 48-Visit Forward (with Safe CUDA Graph Capture -> Eager Fallback, NEVER exit(3)!) ----
     void forward_seq(const int32_t* tok_ids, int p0, int M, int slot0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (m.hybrid.active) m.hybrid.wait_promo();
+        if (m.d_unembed_arena != nullptr) {
+            if (M > decode_batch) use_prefill_arena();
+            else                  ensure_decode_ready();
+        }
         cur_max_pos = p0 + M - 1;
         int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
         std::memcpy(slot_buf, tok_ids, (size_t)M * 4);
@@ -7387,7 +7871,7 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tok_ids, slot_buf, (size_t)M * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, h_pos, (size_t)M * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !swa_in_host && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !swa_in_host && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.pcie_decode_enabled() && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{M, 0, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
@@ -7533,6 +8017,8 @@ struct InkCudaRunner {
     // Speculative Tree-32 / Block-8 verify (100% CUDA-Graph capturable with safe eager fallback!)
     void forward_tree_verify(const InkTreeSpec& tree, int p0, int slot0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        ensure_decode_ready();
+        if (m.hybrid.active) m.hybrid.wait_promo();
         const int M = tree.M;
         {
             int md = 0;
@@ -7651,7 +8137,10 @@ struct InkCudaRunner {
             }
         }
         emit_48_visits(M, 2, slot0, p0, want_taps);
-        if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M, m.d_sec4, m.d_experts, st);   // the hot tier learns from verify steps too
+        if (m.hybrid.active && m.n_host_experts > 0) {
+            m.hybrid.step_promote_host(m.d_sec4, m.d_experts, st);
+            m.hybrid.step_after(M, m.d_sec4, m.d_experts, st);   // the hot tier learns from verify steps too
+        }
         dbg_tree_print(tree, p0);
         dpol_short_kv = false;
     }
@@ -7665,6 +8154,7 @@ struct InkCudaRunner {
     // Batched multi-slot 1-token-per-slot step (B = 1..64 concurrent requests, with safe eager fallback!)
     void forward_batched(const int32_t* tok_ids, const int32_t* slot_ids, const int32_t* pos_arr, int B, bool want_taps = false) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        ensure_decode_ready();
         {
             int mp = 0;
             for (int i = 0; i < B; ++i) mp = std::max(mp, pos_arr[i]);
@@ -7678,7 +8168,7 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_slots, slot_buf + B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, slot_buf + 2 * B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && !m.hybrid.pcie_decode_enabled() && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{B, 10, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
@@ -7854,6 +8344,21 @@ struct InkCudaRunner {
     // Fast exact 2-stage screened argmax (0.14 ms on RTX 5090, 100.000% mathematically bit-exact up to M <= 32!)
     void head_argmax_exact(int M, int32_t* h_out_ids) {
         prof_mark_start();
+        if (in_prefill_arena) {
+            if (M <= decode_batch) {
+                INK_CK(cudaMemcpyAsync(dec_ptrs.d_h_norm, d_h_norm, (size_t)M * kInkHidden * 4, cudaMemcpyDeviceToDevice, st));
+                ensure_decode_ready();
+            } else {
+                head_logits_full(M);
+                k_ink_argmax_rows<<<M, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax);
+                prof_mark_end(7);
+                INK_CK(cudaMemcpyAsync(h_out_ids, d_argmax, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+                INK_CK(cudaStreamSynchronize(st));
+                return;
+            }
+        } else {
+            ensure_decode_ready();
+        }
         const auto& ui = m.tinfo("model.llm.unembed.weight");
         // Opt-in RTX 5090 fast exact FMT_Q8ROW argmax (SQ-20 unembed is in-place Q8_ROW -> 0 extra VRAM, 0.28 ms!)
         if (ui.fmt == FMT_Q8ROW && rtx5090::dspark_opt_on() && !rtx5090::exact_mode_on() &&
@@ -8007,12 +8512,47 @@ struct InkCudaRunner {
                     hm, d_h_norm2, d_dot_hat, d_max_lb, d_cand_ids, d_cand_cnt, 4096, mc, V);
                 if (ui.fmt == FMT_BF16) {
                     k_ink_screen_eval_bf16<<<mc, 256, 0, st>>>(
-                        (const uint16_t*)(m.d_trunk + ui.off), hm, d_cand_ids, d_cand_cnt, 4096, d_argmax + m0, mc);
+                        (const uint16_t*)m.unembed_ptr(), hm, d_cand_ids, d_cand_cnt, 4096, d_argmax + m0, mc);
                 } else {
                     k_ink_screen_eval_s6k<<<mc, 256, 0, st>>>(
-                        m.d_trunk + ui.off, hm, d_cand_ids, d_cand_cnt, 4096, d_argmax + m0, mc);
+                        m.unembed_ptr(), hm, d_cand_ids, d_cand_cnt, 4096, d_argmax + m0, mc);
                 }
             }
+            INK_CK(cudaMemcpyAsync(h_out_ids, d_argmax, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+            INK_CK(cudaStreamSynchronize(st));
+            return;
+        }
+        // Fused 4-lane dp4a_i8 S_K Unembed + Argmax when unembed_screen is unavailable (8 GiB VRAM):
+        // skips writing d_logits + k_ink_softcap + k_ink_argmax_rows (~19 MB/step VRAM traffic saved!).
+        if (M <= 16 && (m.sm_cc == 61 || m.sm_cc >= 75) &&
+            (ui.fmt == FMT_S5_K || ui.fmt == FMT_S6_K || ui.fmt == FMT_S8_K) &&
+            (size_t)M * (kInkHidden / 64) <= (size_t)moe_ws.cap_M * (kInkHidden / 64)) {
+            const int V = m.man.c.vocab_unpadded;
+            const int grid = (V + 31) / 32;
+            const uint8_t* W = m.unembed_ptr();
+            const int nblk = M * (kInkHidden / 64);
+            k_ink_quant_q8_1<<<(nblk + 7) / 8, 256, 0, st>>>(d_h_norm, moe_ws.xq_sk, M, kInkHidden);
+            // Reuse unused d_dot_hat (8 * 200058 floats = 6.4 MB) for [M, grid] partial (val, idx) pairs (~400 KB each)
+            float* part_val = d_dot_hat;
+            int32_t* part_idx = reinterpret_cast<int32_t*>(d_dot_hat + (size_t)M * grid);
+            if (ui.fmt == FMT_S5_K) {
+                if (M == 1)      k_ink_gemv_sk_dp4a_argmax<FMT_S5_K, 1><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else if (M <= 4) k_ink_gemv_sk_dp4a_argmax<FMT_S5_K, 4><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else if (M <= 8) k_ink_gemv_sk_dp4a_argmax<FMT_S5_K, 8><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else             k_ink_gemv_sk_dp4a_argmax<FMT_S5_K, 16><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+            } else if (ui.fmt == FMT_S6_K) {
+                if (M == 1)      k_ink_gemv_sk_dp4a_argmax<FMT_S6_K, 1><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else if (M <= 4) k_ink_gemv_sk_dp4a_argmax<FMT_S6_K, 4><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else if (M <= 8) k_ink_gemv_sk_dp4a_argmax<FMT_S6_K, 8><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else             k_ink_gemv_sk_dp4a_argmax<FMT_S6_K, 16><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+            } else {
+                if (M == 1)      k_ink_gemv_sk_dp4a_argmax<FMT_S8_K, 1><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else if (M <= 4) k_ink_gemv_sk_dp4a_argmax<FMT_S8_K, 4><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else if (M <= 8) k_ink_gemv_sk_dp4a_argmax<FMT_S8_K, 8><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+                else             k_ink_gemv_sk_dp4a_argmax<FMT_S8_K, 16><<<grid, 128, 0, st>>>(W, moe_ws.xq_sk, part_val, part_idx, M, V, kInkHidden);
+            }
+            k_ink_argmax_part_reduce<<<M, 256, 0, st>>>(part_val, part_idx, grid, d_argmax);
+            prof_mark_end(7);
             INK_CK(cudaMemcpyAsync(h_out_ids, d_argmax, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
             INK_CK(cudaStreamSynchronize(st));
             return;
@@ -8023,6 +8563,7 @@ struct InkCudaRunner {
             head_logits_from(d_h_norm + (size_t)m0 * kInkHidden, mc);
             k_ink_argmax_rows<<<mc, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax + m0);
         }
+        prof_mark_end(7);
         INK_CK(cudaMemcpyAsync(h_out_ids, d_argmax, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
         INK_CK(cudaStreamSynchronize(st));
     }
@@ -8056,6 +8597,12 @@ struct InkCudaRunner {
     }
 
     void head_logits_from(const float* d_h_src, int n_want) {
+        if (in_prefill_arena && ptr_in_unembed_arena(d_h_src)) {
+            float* safe_dst = (n_want <= decode_batch) ? dec_ptrs.d_h_norm : d_img_emb;
+            INK_CK(cudaMemcpyAsync(safe_dst, d_h_src, (size_t)n_want * kInkHidden * 4, cudaMemcpyDeviceToDevice, st));
+            d_h_src = safe_dst;
+        }
+        ensure_decode_ready();
         ensure_logits(n_want);
         const int V = m.man.c.vocab_unpadded;
         const auto& ui = m.tinfo("model.llm.unembed.weight");
@@ -8106,6 +8653,11 @@ struct InkCudaRunner {
         if (d_q8_tile_id)   { cudaFree(d_q8_tile_id);   d_q8_tile_id  = nullptr; }
         q8_argmax_cap_M = 0; q8_argmax_vt_nom = 0;
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (in_prefill_arena) {
+            apply_ptrs(dec_ptrs);
+            moe_ws.unbind_external();
+            in_prefill_arena = false;
+        }
         for (auto& e : graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         graph_cache.clear();
         if (m.ls_active) {
@@ -8185,8 +8737,12 @@ struct InkCudaRunner {
         fr_act(d_mixed); fr_act(d_msgs); fr_act(d_inp0); fr_act(d_inp1); fr_act(d_inp2);
         fr_act(d_q); fr_act(d_k_raw); fr_act(d_v_raw); fr_act(d_k); fr_act(d_v); fr_act(d_r);
         fr_act(d_k_dyn); fr_act(d_v_dyn); fr_act(d_sinks); fr_act(d_gate_attn); fr_act(d_rel_table);
-        fr_act(d_attn_out); fr_act(d_wo_raw); fr_act(d_wo_conv); fr_act(d_moe_in); fr_act(d_moe_raw); fr_act(d_moe_conv);
-        fr_act(d_h_norm);
+        fr_act(d_attn_out);
+        if (d_wo_raw == d_ctrl_gain) d_wo_raw = nullptr; else fr_act(d_wo_raw);
+        fr_act(d_wo_conv); fr_act(d_moe_in);
+        if (d_moe_raw == d_ctrl_gain) d_moe_raw = nullptr; else fr_act(d_moe_raw);
+        fr_act(d_moe_conv);
+        if (d_h_norm == d_ctrl_forget) d_h_norm = nullptr; else fr_act(d_h_norm);
         for (int i = 0; i < 4; ++i) { fr_act(d_taps[i]); fr_act(d_taps_compact[i]); }
         fr_act(d_ctrl_cat); fr_act(d_ctrl_gate); fr_act(d_ctrl_gain); fr_act(d_ctrl_forget);
         fr_act(d_attn_pm); fr_act(d_attn_pl); fr_act(d_attn_po);
@@ -8197,6 +8753,13 @@ struct InkCudaRunner {
         } else {
             fr(d_pf_q); fr(d_pf_k); fr(d_pf_v); fr(d_pf_p); fr(d_pf_s); fr(d_pf_o); fr(d_pf_ot); fr(d_pf_m); fr(d_pf_l);
         }
+        if (!pf32_in_arena) {
+            fr(d_pf32_q); fr(d_pf32_k); fr(d_pf32_v); fr(d_pf32_s); fr(d_pf32_o); fr(d_pf32_m); fr(d_pf32_l);
+        } else {
+            d_pf32_q = d_pf32_k = d_pf32_v = d_pf32_s = d_pf32_o = d_pf32_m = d_pf32_l = nullptr;
+            pf32_in_arena = false;
+        }
+        pf32_m_cap = 0;
         fr_act(d_stage_k); fr_act(d_stage_v); fr_act(d_stage_sconv);
         fr_act(d_kv_desc_arr); fr_act(d_sconv_pool_arr); fr_act(d_acc_path);
         fr_act(d_x_bf16); fr_act(d_w_scratch); fr(d_logits); fr_act(d_xq8); fr_act(d_xs8);

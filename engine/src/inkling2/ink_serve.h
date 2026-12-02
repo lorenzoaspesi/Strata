@@ -30,6 +30,7 @@
 #include "ink_gov.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
+#include "ink_session.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
 
@@ -503,6 +504,8 @@ struct ActiveReq {
     bool cancelled = false;
     bool admitted = false;
     bool slot_read = false;
+    int  reused = 0;
+    int  prompt_ckpt_len = 0;  // prompt-end ShortConv4 checkpoint for multi-turn prefix reuse past hidden thinking (#6627)
     // STRATA_INK_SPEC=adapt governor state (measurement experiment, see run_serve_loop)
     int gov_plain_left = 0;    // plain decode steps still to run before the next speculative probe
     int gov_fail = 0;          // consecutive failed windows (the pause grows with it, ink_gov.h)
@@ -532,6 +535,9 @@ struct ServeConfig {
     std::string conv_cache_dir;
     int64_t conv_cache_bytes = 0;
     std::string version = "0.1.74";
+    int64_t conversation_cache_mib = 0;   // --conversation-cache-mib N (RAM LRU tier)
+    int64_t conversation_spill_mib = 0;   // --conversation-spill-mib M (ephemeral SSD spill tier)
+    std::string conversation_spill_dir;   // --conversation-spill-dir DIR
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -647,20 +653,37 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         std::fprintf(stderr, "[ink-serve] --slot-cache-mib %lld: this load cannot park a conversation (layer split over several cards, or a backend without the hooks): off\n",
                      static_cast<long long>(cfg.slot_cache_bytes / 1048576));
     const int64_t slot_cache_eff = slot_cache_usable ? cfg.slot_cache_bytes : 0;
+    const auto bstats = backend.stats();
+    const int kv_is_fp8 = (bstats.kv_dtype == KvDtype::FP8_E4M3) ? 1 : 0;
+    const uint64_t model_fp = ink_model_fingerprint(cfg.model_path, c);
+    const uint64_t config_fp = ink_config_fingerprint(cfg.version, bstats.kv_dtype, c);
     const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
     const auto kv_str = [&]() -> const char* {
-        const KvDtype kd = backend.stats().kv_dtype;
+        const KvDtype kd = bstats.kv_dtype;
         if (kd == KvDtype::FP8_E4M3) return "fp8";
         if (kd == KvDtype::K8V8)     return "k8v8";
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d",
+    InkConversationCache conv_cache;
+    {
+        std::string spill_root = cfg.conversation_spill_dir;
+        if (spill_root.empty() && cfg.conversation_spill_mib > 0) {
+            std::filesystem::path mp(cfg.model_path);
+            if (mp.has_parent_path()) spill_root = (mp.parent_path() / "conversation-spill").string();
+        }
+        conv_cache.configure(cfg.conversation_cache_mib, cfg.conversation_spill_mib, spill_root,
+                             model_fp, config_fp, kv_is_fp8, eff_max_ctx);
+    }
+
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d session_fp=v1:%016llx:%016llx",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off",
+          static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576),
+          static_cast<unsigned long long>(model_fp), static_cast<unsigned long long>(config_fp));
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);
@@ -1007,14 +1030,57 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
         }
         if (reuse == 0) {
-            backend.reset_slot(rq.slot);
-            rq.cached_prefix.clear();
-            rq.prompt_ckpt_prefix.clear();
-            rq.ckpt_pics.clear();
-            rq.shared_prefix.clear();
+            // Park outgoing slot-0 conversation into RAM/SSD conversation cache before resetting
+            if (rq.slot == 0 && conv_cache.enabled() && rq.cached_prefix.size() >= 64) {
+                int park_len = static_cast<int>(rq.cached_prefix.size());
+                const int ckpt_len = static_cast<int>(rq.prompt_ckpt_prefix.size());
+                if (ckpt_len >= 64 && park_len > ckpt_len &&
+                    park_len - ckpt_len <= backend.swa_slack() &&
+                    backend.restore_prompt_checkpoint(0, ckpt_len)) {
+                    park_len = ckpt_len;
+                }
+                InkSlotSnapshot parked;
+                std::string perr;
+                if (backend.export_slot(0, park_len, parked, perr)) {
+                    parked.model_fp = model_fp;
+                    parked.config_fp = config_fp;
+                    parked.tokens.assign(rq.cached_prefix.begin(), rq.cached_prefix.begin() + park_len);
+                    conv_cache.park(std::move(parked));
+                }
+            }
+            // Check RAM + SSD spill conversation cache for a matching prefix before resetting
+            bool hit_cache = false;
+            if (rq.slot == 0 && pg.images.empty() && conv_cache.enabled()) {
+                InkSlotSnapshot restored;
+                std::string tier;
+                if (conv_cache.lookup(rq.prompt_ids, restored, tier)) {
+                    std::string ierr;
+                    if (backend.import_slot(0, restored, ierr)) {
+                        rq.cached_prefix = std::move(restored.tokens);
+                        rq.prompt_ckpt_prefix.clear();
+                        rq.ckpt_pics.clear();
+                        rq.prompt_ckpt_len = 0;
+                        rq.shared_prefix.clear();
+                        reuse = static_cast<int>(rq.cached_prefix.size());
+                        hit_cache = true;
+                        std::fprintf(stderr, "strata-inkling serve: conversation cache hit (%s): %d tokens restored\n",
+                                     tier.c_str(), reuse);
+                        proto("RESUME %d", reuse);
+                    }
+                }
+            }
+            if (!hit_cache) {
+                backend.reset_slot(rq.slot);
+                rq.cached_prefix.clear();
+                rq.prompt_ckpt_prefix.clear();
+                rq.ckpt_pics.clear();
+                rq.prompt_ckpt_len = 0;
+                rq.shared_prefix.clear();
+            }
         } else {
             proto("RESUME %d", reuse);
         }
+        rq.reused = reuse;
         // the slot's resident prefix now continues as this request's prompt: its pictures are this prompt's pictures (the ones inside the reused part are equal by the test above)
         rq.cached_pics = rq.prompt_pics;
         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
@@ -1100,6 +1166,68 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     proto("BCOK %d %zu", s, cids.size());
                 }
             }
+            return true;
+        }
+        if (line.rfind("SAVE ", 0) == 0) {
+            const std::string path = line.substr(5);
+            if (reqs[0].active) {
+                proto("SERR invalid 0 slot 0 is busy");
+                return true;
+            }
+            if (reqs[0].cached_prefix.empty()) {
+                proto("SERR invalid 0 no active conversation to save");
+                return true;
+            }
+            const double t0 = now_s();
+            int save_len = static_cast<int>(reqs[0].cached_prefix.size());
+            const int ckpt_len = static_cast<int>(reqs[0].prompt_ckpt_prefix.size());
+            if (ckpt_len > 0 && save_len > ckpt_len &&
+                save_len - ckpt_len <= backend.swa_slack() &&
+                backend.restore_prompt_checkpoint(0, ckpt_len)) {
+                save_len = ckpt_len;
+                reqs[0].cached_prefix.resize(static_cast<size_t>(save_len));
+            }
+            InkSlotSnapshot snap;
+            std::string serr, kind = "io";
+            if (!backend.export_slot(0, save_len, snap, serr)) {
+                proto("SERR invalid 0 %s", serr.c_str());
+                return true;
+            }
+            snap.model_fp = model_fp;
+            snap.config_fp = config_fp;
+            snap.tokens.assign(reqs[0].cached_prefix.begin(), reqs[0].cached_prefix.begin() + save_len);
+            uint64_t bytes = 0;
+            if (!ink_session_write(path, snap, bytes, serr, kind)) {
+                proto("SERR %s 0 %s", kind.c_str(), serr.c_str());
+                return true;
+            }
+            const double ms = (now_s() - t0) * 1000.0;
+            proto("SAVED %d %llu %.1f", snap.n_tokens, static_cast<unsigned long long>(bytes), ms);
+            return true;
+        }
+        if (line.rfind("RESTORE ", 0) == 0) {
+            const std::string path = line.substr(8);
+            if (reqs[0].active) {
+                proto("SERR invalid 0 slot 0 is busy");
+                return true;
+            }
+            const double t0 = now_s();
+            InkSlotSnapshot snap;
+            uint64_t bytes = 0;
+            std::string serr, kind = "io";
+            if (!ink_session_read(path, model_fp, config_fp, kv_is_fp8, cfg.bopts.max_ctx, snap, bytes, serr, kind)) {
+                proto("SERR %s 0 %s", kind.c_str(), serr.c_str());
+                return true;
+            }
+            if (!backend.import_slot(0, snap, serr)) {
+                proto("SERR io 0 %s", serr.c_str());
+                return true;
+            }
+            reqs[0].cached_prefix = std::move(snap.tokens);
+            reqs[0].prompt_ckpt_prefix.clear();
+            reqs[0].shared_prefix.clear();
+            const double ms = (now_s() - t0) * 1000.0;
+            proto("RESTORED %d %llu %.1f", snap.n_tokens, static_cast<unsigned long long>(bytes), ms);
             return true;
         }
         if (line.rfind("GEN ", 0) == 0 || line.rfind("BGEN ", 0) == 0 || line.rfind("GENERATE ", 0) == 0) {
@@ -1706,7 +1834,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     const bool cont = !(stop || hit_len || hit_hold || hit_loop);
                     if (!rq.slot_read) proto("T %d", tok);
                     const char* fin = stop ? "stop" : hit_hold ? "hold" : hit_len ? "length" : hit_loop ? "stop" : "admit";
-                    proto("DONE %d %d %.1f 0.0 %s 0 0 %d", rq.slot_read ? 0 : 1, rq.prompt_len, rq.prompt_ms, fin, rq.reused_tokens);
+                    proto("DONE %d %d %.1f 0.0 %s %d %d %d",
+                          rq.slot_read ? 0 : 1, rq.prompt_len, rq.prompt_ms, fin,
+                          rq.drafts_accepted, rq.drafts_offered, rq.reused_tokens);
                     proto("BADM %d %d", rq.slot, cont ? 1 : 0);
                     if (rq.slot_read) proto("BT %d %d", rq.slot, tok);
                     rq.admitted = true;

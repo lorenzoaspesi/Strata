@@ -1169,8 +1169,20 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--kv-offload") {
             cfg.bopts.kv_offload = next();
+        } else if (a == "--kv-resident") {
+            cfg.bopts.kv_resident = std::max(0, std::atoi(next().c_str()));
         } else if (a == "--kv-prealloc") {
             cfg.bopts.kv_prealloc = true;
+        } else if (a == "--conversation-cache-mib") {
+            cfg.conversation_cache_mib = std::max<int64_t>(0, std::atoll(next().c_str()));
+        } else if (a == "--conversation-spill-mib") {
+            cfg.conversation_spill_mib = std::max<int64_t>(0, std::atoll(next().c_str()));
+        } else if (a == "--conversation-spill-dir") {
+            cfg.conversation_spill_dir = next();
+        } else if (a == "--conversation-cache-min-free-mib") {
+            (void)next();
+        } else if (a == "--session-save-reclaim") {
+            // accepted for parity with main strata engine
         } else if (a == "--draft") {
             cfg.draft_mode = next();
             cfg.bopts.enable_dspark = (cfg.draft_mode != "off");
