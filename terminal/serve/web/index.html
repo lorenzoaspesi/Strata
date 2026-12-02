@@ -35,7 +35,13 @@
   <span class="st-header__spacer"></span>
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
-  <select class="st-select" id="model-select" aria-label="Switch model" title="Switch model" hidden></select>
+  <div class="model-picker" id="model-picker" hidden>
+    <button class="st-btn st-btn--secondary model-picker__btn" id="model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Switch model">
+      <span class="model-picker__label" id="model-label"></span>
+      <svg class="st-icon st-icon--sm model-picker__chev"><use href="web/sprite.svg#i-chevron"/></svg>
+    </button>
+    <div class="model-picker__menu" id="model-menu" role="listbox" aria-label="Models" hidden></div>
+  </div>
   <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark" data-i18n-title="theme.title" data-i18n-label="theme.label">
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
