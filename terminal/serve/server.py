@@ -4674,6 +4674,8 @@ class Service:
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
+        self.switch_target = None                       # Path to switch to via execv when POST /switch-model succeeds
+        self._switch_ev = threading.Event()
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
         # matters); empty = no CORS headers at all, as before
         self.cors_origins: list[str] = []
@@ -8379,6 +8381,11 @@ def make_handler(svc: Service):
                                records if request_id else {"requests": records, "retention": 100, "persistent": False,
                                                           "loaded": svc.loaded(), "auto_load": hasattr(svc.engine, "restart")})
                 return
+            if path == "/api/profiles":
+                if self._authorized():
+                    cur = Path(svc.config_path).stem if svc.config_path else None
+                    self._json(200, {"active": cur, "profiles": list_launch_profiles(svc.config_path)})
+                return
             if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                 if self._authorized():
                     try:
@@ -8533,6 +8540,39 @@ def make_handler(svc: Service):
                 return
             if path == "/config":
                 self._config_post()
+                return
+            if path == "/switch-model":
+                if not self._own_page("the model can be switched"):
+                    return
+                raw = self._body()
+                if raw is None:
+                    return
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                except (UnicodeDecodeError, ValueError):
+                    req = None
+                if not isinstance(req, dict) or not isinstance(req.get("profile"), str) or not req["profile"].strip():
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "profile name is required"}})
+                    return
+                profile_name = req["profile"].strip()
+                target = resolve_launch_profile(svc.config_path, profile_name)
+                if target is None:
+                    self._json(404, {"error": {"type": "invalid_request_error", "message": f"unknown profile: {profile_name}"}})
+                    return
+                if svc.config_path and target.resolve() == Path(svc.config_path).resolve():
+                    self._json(200, {"status": "unchanged", "profile": target.stem})
+                    return
+                try:
+                    r = svc.unload()
+                except EngineStuck as e:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if r == "busy":
+                    self._json(409, {"status": "busy", "error": {"type": "server_error", "message": "model is busy"}})
+                    return
+                svc.switch_target = target
+                svc._switch_ev.set()
+                self._json(200, {"status": "switching", "profile": target.stem})
                 return
             if path in ("/unload", "/load") and not self._control_body():
                 return
@@ -10032,6 +10072,90 @@ def thinking_level_line(config_effort: str | None, inkling: bool) -> str | None:
     return None
 
 
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def list_launch_profiles(config_path: str | Path | None) -> list[dict]:
+    """List sibling launch JSON configs in the active config's directory (skipping *.tune.json)."""
+    if not config_path:
+        return []
+    cur = Path(config_path)
+    parent = cur.parent
+    if not parent.is_dir():
+        return []
+    try:
+        cur_resolved = cur.resolve()
+    except OSError:
+        cur_resolved = cur
+    out: list[dict] = []
+    for p in sorted(parent.glob("*.json")):
+        if p.name.endswith(".tune.json") or not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or ("args" not in data and "exe" not in data):
+            continue
+        try:
+            active = p.resolve() == cur_resolved
+        except OSError:
+            active = p == cur
+        out.append({
+            "name": p.stem,
+            "model": str(data.get("model_name") or p.stem),
+            "active": active,
+        })
+    return out
+
+
+def resolve_launch_profile(config_path: str | Path | None, profile_name: str) -> Path | None:
+    """Resolve a profile stem safely inside config_path's directory."""
+    if not config_path or not isinstance(profile_name, str):
+        return None
+    if not _PROFILE_NAME_RE.fullmatch(profile_name) or ".." in profile_name or profile_name.endswith(".tune"):
+        return None
+    parent = Path(config_path).parent
+    if not parent.is_dir():
+        return None
+    cand = parent / f"{profile_name}.json"
+    try:
+        cand_resolved = cand.resolve()
+        parent_resolved = parent.resolve()
+        if cand_resolved.parent != parent_resolved or not cand_resolved.is_file():
+            return None
+        data = json.loads(cand_resolved.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or ("args" not in data and "exe" not in data):
+        return None
+    return cand_resolved
+
+
+def argv_with_config(argv: list[str], new_config: str) -> list[str]:
+    """Return argv with --config updated to new_config."""
+    out: list[str] = []
+    replaced = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--config" and i + 1 < len(argv):
+            out.extend(["--config", new_config])
+            replaced = True
+            i += 2
+            continue
+        if tok.startswith("--config="):
+            out.append(f"--config={new_config}")
+            replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out.extend(["--config", new_config])
+    return out
+
+
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
@@ -10738,8 +10862,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 return 6                                # the finally below closes everything once
         if event_sink is not None:
             notify_lifecycle("ready", record)
-        while True:
-            time.sleep(1)                               # Windows never delivers Ctrl+C to an untimed Event.wait()
+        while not svc._switch_ev.wait(1):               # Windows never delivers Ctrl+C to an untimed Event.wait()
+            pass
     except KeyboardInterrupt:
         interrupted = True
         notify_lifecycle("stopping", {"reason": termination, "instance_id": svc.instance_id})
@@ -10764,7 +10888,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers = [httpd.shutdown,
+        closers = [httpd.shutdown, httpd.server_close,
                    (lambda: svc.disk_cache.close(svc)) if svc.disk_cache is not None else None,
                    getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
@@ -10786,6 +10910,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             finished.set()
         if interrupted:
             print("[strata] stopped", flush=True)
+    if svc.switch_target is not None and not interrupted:
+        if attestation_key is not None:
+            os.environ["STRATA_OWNER_ATTEST_KEY"] = attestation_key
+        if a.owner_fd is not None:
+            try:
+                os.set_inheritable(a.owner_fd, True)
+            except OSError:
+                pass
+        new_argv = argv_with_config(sys.argv[1:], str(svc.switch_target))
+        print(f"[strata] switching model -> {svc.switch_target.stem} ...", flush=True)
+        os.execv(sys.executable, [sys.executable, "-m", "serve.server", *new_argv])
     exit_code = (8 if not drained else
                  interrupt_exit_code if interrupted and termination == "sigint" else 0)
     notify_lifecycle("stopped", {"instance_id": svc.instance_id, "reason": termination if interrupted else "normal",
