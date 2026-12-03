@@ -254,11 +254,44 @@ def _is_network_or_invalid_path(raw: str) -> bool:
     return norm.startswith("\\\\") or norm.startswith("\\??\\")
 
 
+def _stage_sidecars(path: str | Path) -> list[Path]:
+    p = Path(path)
+    name = p.name
+    if not (name.startswith(SESSION_PREFIX) and name.endswith(SESSION_SUFFIX)):
+        return []
+    prefix = name + ".stage"
+    try:
+        return [
+            p.parent / child
+            for child in os.listdir(p.parent)
+            if child.startswith(prefix) and child[len(prefix) :].isdigit()
+        ]
+    except OSError:
+        return []
+
+
+def _session_total_bytes(path: str | Path) -> int:
+    total = os.lstat(path).st_size
+    for sc in _stage_sidecars(path):
+        try:
+            st = os.lstat(sc)
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+        except OSError:
+            pass
+    return total
+
+
 def _safe_unlink(path: str | Path) -> None:
     try:
         os.unlink(path)
     except OSError:
         pass
+    for sc in _stage_sidecars(path):
+        try:
+            os.unlink(sc)
+        except OSError:
+            pass
 
 
 class DiskSessionCache:
@@ -438,7 +471,8 @@ class DiskSessionCache:
                 _safe_unlink(bpath)
                 dirty_index = True
                 continue
-            if item.get("bytes") != st.st_size:
+            total_bytes = _session_total_bytes(bpath)
+            if item.get("bytes") != total_bytes:
                 dirty_index = True
             try:
                 if any(isinstance(t, bool) for t in tokens):
@@ -471,7 +505,7 @@ class DiskSessionCache:
                 "filename": fname,
                 "tokens": coerced_tokens,
                 "prompt_len": prompt_len,
-                "bytes": int(st.st_size),
+                "bytes": int(total_bytes),
                 "last_used": last_used,
                 "created_at": created_at,
             }
@@ -482,12 +516,17 @@ class DiskSessionCache:
 
         self.entries = valid
 
-        # Remove orphan session-*.bin and leftover .tmp files.
+        # Remove orphan session-*.bin (and orphan .stageN sidecars) and leftover .tmp files.
         try:
             for child in os.listdir(self.dir):
                 if child == INDEX_NAME or child in referenced_files:
                     continue
-                if (child.startswith(SESSION_PREFIX) and child.endswith(SESSION_SUFFIX)) or child.endswith(".tmp"):
+                if child.startswith(SESSION_PREFIX) and ".bin.stage" in child:
+                    base, _, suffix = child.rpartition(".stage")
+                    if suffix.isdigit() and base in referenced_files:
+                        continue
+                    _safe_unlink(os.path.join(self.dir, child))
+                elif (child.startswith(SESSION_PREFIX) and child.endswith(SESSION_SUFFIX)) or child.endswith(".tmp"):
                     _safe_unlink(os.path.join(self.dir, child))
         except OSError:
             pass
@@ -903,8 +942,9 @@ class DiskSessionCache:
             return False
 
         try:
-            actual_bytes = os.lstat(bpath).st_size
+            actual_bytes = _session_total_bytes(bpath)
         except OSError as exc:
+            _safe_unlink(bpath)
             print(f"[strata] disk cache: saved file disappeared ({exc})", flush=True)
             return False
 
