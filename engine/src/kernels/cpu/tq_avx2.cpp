@@ -186,16 +186,156 @@ void rows_tqp_fast_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* con
     }
 }
 
+// Vectorized bit-exact TQP5/6/7 (Gyro-L) AVX2 kernel:
+// - 8 states per 64-bit window (1 unaligned u64 load for chunks 1..7, wrap-assembled u64 for chunk 0)
+// - vpshufb + vpsrlvd + vpand extracts all 8 states into a __m256i
+// - vpgatherdd gathers 8 int16 pairs (= 16 weights) from the compact 128 KiB tq_state_table_tqp()
+// - split into two 64-weight halves to prevent YMM register spills, with compile-time NT_CONST specialization.
+// Bit-for-bit identical to rows_scalar_tqp_t<KB>.
+inline uint64_t tq_ld64(const uint8_t* p) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+template <int KB>
+inline uint64_t tqp_wrap_win0(const uint8_t* qs) {
+    if constexpr (KB == 5) {
+        return (uint64_t) tq_ld32(qs + 35) | ((uint64_t) qs[39] << 32) | ((uint64_t) tq_ld32(qs) << 40);
+    } else if constexpr (KB == 6) {
+        return (uint64_t) tq_ld32(qs + 42) | ((uint64_t) tq_ld16(qs + 46) << 32) | ((uint64_t) tq_ld16(qs) << 48);
+    } else {
+        return (uint64_t) tq_ld32(qs + 49) | ((uint64_t) tq_ld16(qs + 53) << 32) | ((uint64_t) qs[55] << 48) |
+               ((uint64_t) qs[0] << 56);
+    }
+}
+
+template <int KB>
+inline __m256i tqp_shuf_mask() {
+    alignas(32) int8_t m[32];
+    for (int j = 0; j < 8; ++j) {
+        const int b = ((7 - j) * KB) >> 3;
+        m[4 * j + 0] = (int8_t) b;
+        m[4 * j + 1] = (int8_t) (b + 1);
+        m[4 * j + 2] = (b + 2 < 8) ? (int8_t) (b + 2) : (int8_t) -128;
+        m[4 * j + 3] = (int8_t) -128;
+    }
+    return _mm256_load_si256((const __m256i*) m);
+}
+
+template <int KB>
+inline __m256i tqp_shift_vec() {
+    return _mm256_setr_epi32((7 * KB) & 7, (6 * KB) & 7, (5 * KB) & 7, (4 * KB) & 7,
+                             (3 * KB) & 7, (2 * KB) & 7, (1 * KB) & 7, 0);
+}
+
+template <int KB, int NT_CONST>
+void rows_tqp_gather(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt_rt, float* const* out,
+                     int r0, int r1) {
+    const int nt = (NT_CONST > 0) ? NT_CONST : nt_rt;
+    const int nb = n / 128;
+    constexpr size_t bsz = 2 + 8 * KB;
+    const int* tab32 = tq_state_table_tqp();
+    const __m256i shuf = tqp_shuf_mask<KB>();
+    const __m256i vsh = tqp_shift_vec<KB>();
+    const __m256i vmask = _mm256_set1_epi32(0x7fff);
+    auto load8 = [tab32, shuf, vsh, vmask](uint64_t win) {
+        const __m256i v = _mm256_set1_epi64x((long long) win);
+        const __m256i st = _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(v, shuf), vsh), vmask);
+        return _mm256_i32gather_epi32(tab32, st, 4);
+    };
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* x = w + (size_t) r * row_bytes;
+        __m128 acc[NT_CONST > 0 ? NT_CONST : kTqMaxTokens];
+        for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = x + (size_t) i * bsz;
+            const uint8_t* qs = blk + 2;
+            const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
+
+            const __m256i w0 = load8(tqp_wrap_win0<KB>(qs));
+            const __m256i w1 = load8(tq_ld64(qs + 6 * KB));
+            const __m256i w2 = load8(tq_ld64(qs + 5 * KB));
+            const __m256i w3 = load8(tq_ld64(qs + 4 * KB));
+            __m256i lo_h[NT_CONST > 0 ? NT_CONST : kTqMaxTokens];
+            for (int t = 0; t < nt; ++t) {
+                const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
+                const __m256i p0 = _mm256_add_epi32(_mm256_madd_epi16(w0, _mm256_load_si256(q + 0)),
+                                                    _mm256_madd_epi16(w1, _mm256_load_si256(q + 1)));
+                const __m256i p1 = _mm256_add_epi32(_mm256_madd_epi16(w2, _mm256_load_si256(q + 2)),
+                                                    _mm256_madd_epi16(w3, _mm256_load_si256(q + 3)));
+                lo_h[t] = _mm256_hadd_epi32(p0, p1);
+            }
+
+            const __m256i w4 = load8(tq_ld64(qs + 3 * KB));
+            const __m256i w5 = load8(tq_ld64(qs + 2 * KB));
+            const __m256i w6 = load8(tq_ld64(qs + 1 * KB));
+            const __m256i w7 = load8(tq_ld64(qs));
+            for (int t = 0; t < nt; ++t) {
+                const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
+                const __m256i p2 = _mm256_add_epi32(_mm256_madd_epi16(w4, _mm256_load_si256(q + 4)),
+                                                    _mm256_madd_epi16(w5, _mm256_load_si256(q + 5)));
+                const __m256i p3 = _mm256_add_epi32(_mm256_madd_epi16(w6, _mm256_load_si256(q + 6)),
+                                                    _mm256_madd_epi16(w7, _mm256_load_si256(q + 7)));
+                const __m256i h = _mm256_hadd_epi32(lo_h[t], _mm256_hadd_epi32(p2, p3));
+                const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+                const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t]->d + 4 * i));
+                acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), sc, acc[t]);
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            alignas(16) float v[4];
+            _mm_store_ps(v, acc[t]);
+            out[t][r] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
+        }
+    }
+}
+
+template <int KB>
+void dispatch_tqp_gather(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt, float* const* out,
+                         int r0, int r1) {
+    switch (nt) {
+        case 1: rows_tqp_gather<KB, 1>(w, row_bytes, n, a, 1, out, r0, r1); break;
+        case 2: rows_tqp_gather<KB, 2>(w, row_bytes, n, a, 2, out, r0, r1); break;
+        case 3: rows_tqp_gather<KB, 3>(w, row_bytes, n, a, 3, out, r0, r1); break;
+        case 4: rows_tqp_gather<KB, 4>(w, row_bytes, n, a, 4, out, r0, r1); break;
+        default: rows_tqp_gather<KB, 0>(w, row_bytes, n, a, nt, out, r0, r1); break;
+    }
+}
+
 // #5873: off unless STRATA_TQP_AVX2_FAST=1 (read once).  Our paired A/B (GCC, Ryzen 5 5600X) did not reproduce the PR's gain.
 bool tqp_fast_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_TQP_AVX2_FAST"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 
+bool tqp_gather_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_TQP_AVX2_GATHER"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
+
 }  // namespace
+
+void unpack_act_avx2(const void* q8_0, int n, TqAct& a) {
+    const uint8_t* p = (const uint8_t*) q8_0;
+    const int nb = n / 32;
+    for (int b = 0; b < nb; ++b, p += 34) {
+        a.d[b] = _cvtsh_ss(tq_ld16(p));
+        const __m128i lo = _mm_loadu_si128((const __m128i*) (p + 2));
+        const __m128i hi = _mm_loadu_si128((const __m128i*) (p + 18));
+        _mm256_store_si256((__m256i*) (a.q + 32 * b), _mm256_cvtepi8_epi16(lo));
+        _mm256_store_si256((__m256i*) (a.q + 32 * b + 16), _mm256_cvtepi8_epi16(hi));
+    }
+}
 
 void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                       float* const* out, int r0, int r1) {
+    if (tqp_gather_on() && !tqp_fast_on()) {
+        if (kb == 5) dispatch_tqp_gather<5>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 6) dispatch_tqp_gather<6>(w, row_bytes, n, a, nt, out, r0, r1);
+        else dispatch_tqp_gather<7>(w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
     if (tqp_fast_on()) {
         if (kb == 5) rows_tqp_fast_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
         else if (kb == 6) rows_tqp_fast_t<6>(w, row_bytes, n, a, nt, out, r0, r1);

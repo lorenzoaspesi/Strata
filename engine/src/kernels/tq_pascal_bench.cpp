@@ -387,7 +387,8 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         }
     }
     // the verify window's shape: 2560 x 640 experts, 16 groups of m entries each
-    for (auto gd : {std::pair<int, int>{145, 146}, {145, 144}, {144, 144}, {144, 146}}) {
+    for (auto gd : {std::pair<int, int>{145, 146}, {145, 144}, {144, 144}, {144, 146},
+                    {147, 147}, {148, 148}, {149, 149}}) {
         std::printf("BENCH grouped %-6s/%-6s 16 groups of m entries:", name_of(gd.first), name_of(gd.second));
         for (int m : {1, 2, 3, 4, 8}) {
             Grouped G(gd.first, gd.second, 2560, 640, std::vector<int>(16, m), 8, rng);
