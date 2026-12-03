@@ -189,7 +189,7 @@ void rows_tqp_fast_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* con
 // Vectorized bit-exact TQP5/6/7 (Gyro-L) AVX2 kernel:
 // - 8 states per 64-bit window (1 unaligned u64 load for chunks 1..7, wrap-assembled u64 for chunk 0)
 // - vpshufb + vpsrlvd + vpand extracts all 8 states into a __m256i
-// - vpgatherdd gathers 8 int16 pairs (= 16 weights) from the compact 128 KiB tq_state_table_tqp()
+// - vpgatherdd gathers 8 int16 pairs (= 16 weights) from the compact 8 KiB L1d-resident tq_state_table_tqp()
 // - split into two 64-weight halves to prevent YMM register spills, with compile-time NT_CONST specialization.
 // Bit-for-bit identical to rows_scalar_tqp_t<KB>.
 inline uint64_t tq_ld64(const uint8_t* p) {
@@ -239,10 +239,12 @@ void rows_tqp_gather(const uint8_t* w, size_t row_bytes, int n, const TqAct* con
     const __m256i shuf = tqp_shuf_mask<KB>();
     const __m256i vsh = tqp_shift_vec<KB>();
     const __m256i vmask = _mm256_set1_epi32(0x7fff);
-    auto load8 = [tab32, shuf, vsh, vmask](uint64_t win) {
+    const __m256i vhash = _mm256_set1_epi32((int) 0x9e3779b1u);
+    auto load8 = [tab32, shuf, vsh, vmask, vhash](uint64_t win) {
         const __m256i v = _mm256_set1_epi64x((long long) win);
         const __m256i st = _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(v, shuf), vsh), vmask);
-        return _mm256_i32gather_epi32(tab32, st, 4);
+        const __m256i pt = _mm256_srli_epi32(_mm256_mullo_epi32(st, vhash), 21);
+        return _mm256_i32gather_epi32(tab32, pt, 4);
     };
     for (int r = r0; r < r1; ++r) {
         const uint8_t* x = w + (size_t) r * row_bytes;

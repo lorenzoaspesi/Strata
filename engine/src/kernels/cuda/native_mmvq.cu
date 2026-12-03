@@ -4250,8 +4250,16 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_61[] = {   // Quadro P4000 (sm_61), measured by mmvq_il_parity --bench --emit-table; rows 4 runs as 2 at 5+ cols
+    {23, {{4, 2, 2, 2, 2}, {4, 2, 4, 4, 4}, {4, 2, 2, 2, 4}, {4, 4, 2, 2, 4}}},   // IQ4_XS
+    {12, {{4, 4, 2, 2, 2}, {2, 4, 4, 4, 4}, {4, 4, 2, 4, 4}, {4, 4, 4, 4, 4}}},   // Q4_K
+    {13, {{2, 2, 4, 4, 2}, {4, 4, 2, 4, 2}, {4, 2, 2, 4, 4}, {4, 4, 4, 4, 4}}},   // Q5_K
+    {14, {{2, 2, 4, 4, 4}, {2, 2, 2, 4, 4}, {1, 4, 1, 1, 1}, {4, 4, 4, 4, 4}}},   // Q6_K
+    {11, {{4, 4, 4, 4, 2}, {4, 4, 4, 4, 4}, {4, 4, 4, 2, 2}, {1, 4, 4, 4, 4}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
+    {61, kIlRows58_61, sizeof(kIlRows58_61) / sizeof(IlRows58)},
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
