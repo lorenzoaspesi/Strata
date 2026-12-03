@@ -63,7 +63,7 @@ const char* tq_isa_name(TqIsa isa);
 
 /// The 32768 x 4 int16 state table of the fork's types (filled on first use; thread-safe).
 const int16_t* tq_state_table();
-/// Compact 32768 x 2 int16 (128 KiB) first-pair table for TQP5/6/7 (Gyro-L) AVX2 gather.
+/// Compact 2048 x 2 int16 (8 KiB, L1d-resident) codebook table for TQP5/6/7 (Gyro-L) AVX2 gather.
 const int32_t* tq_state_table_tqp();
 /// The same for the computed codebook of TQK5X / TQK4X (tq_computed.hpp).
 const int16_t* tq_state_table_computed();

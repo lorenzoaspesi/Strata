@@ -26,10 +26,18 @@ namespace strata::kernels::cpu {
 namespace {
 
 alignas(64) int16_t g_table[(tq_detail::kTqStateMask + 1) * 4];
-alignas(64) int32_t g_table_tqp[tq_detail::kTqStateMask + 1];
+alignas(64) int32_t g_table_tqp[2048];
 alignas(64) int16_t g_table_c[(tq_detail::kTqStateMask + 1) * 4];
 
 void fill_table() {
+    for (uint32_t pt = 0; pt < 2048u; ++pt) {
+        int16_t pair[2];
+        for (int j = 0; j < 2; ++j) {
+            const float v = tq_detail::tq_half_to_float(tq_lut_f16[2 * pt + j]) * 8192.0f;
+            pair[j] = (int16_t) (v < 0.0f ? v - 0.5f : v + 0.5f);
+        }
+        std::memcpy(&g_table_tqp[pt], pair, 4);
+    }
     for (uint32_t s = 0; s <= tq_detail::kTqStateMask; ++s) {
         const uint32_t x = s * 0x9e3779b1u;
         const uint32_t pts[2] = {x >> 21, (x >> 10) & 2047u};   // the hash's two codebook points
@@ -39,7 +47,6 @@ void fill_table() {
                 const float v = tq_detail::tq_half_to_float(tq_lut_f16[2 * pts[h] + j]) * 8192.0f;
                 g_table[4 * s + 2 * h + j] = (int16_t) (v < 0.0f ? v - 0.5f : v + 0.5f);
             }
-        std::memcpy(&g_table_tqp[s], &g_table[4 * s], 4);
     }
 }
 
