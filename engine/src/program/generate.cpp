@@ -19330,9 +19330,9 @@ int main(int argc, char** argv) {
                                 c0.imgs = checks[ci].imgs;
                                 c0.gdn = checks[ci].gdn;
                                 c0.ple = checks[ci].ple;
-                                c0.qsa_tails = checks[ci].qsa_tails;
-                                c0.qsa_dead = checks[ci].qsa_dead;
-                                c0.qsa_block_pos = checks[ci].qsa_block_pos;
+                                c0.tails = checks[ci].tails;
+                                c0.dead = checks[ci].dead;
+                                c0.block_pos = checks[ci].block_pos;
                                 c0.used = checks[ci].used;
                                 c0.pinned = checks[ci].pinned;
                                 c0.dev_tag = checks[ci].dev_tag;
