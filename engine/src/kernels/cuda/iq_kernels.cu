@@ -845,22 +845,51 @@ __device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, c
 // is only 2-byte aligned (block strides are 42/50/58 bytes).
 template<int TY>
 __device__ __forceinline__ void tqp_states8(const uint8_t* __restrict__ qs, int lane, uint32_t s[8]) {
-    constexpr int K = TqInfo<TY>::K, NB = 8 * K, NW = K + 2 < 8 ? K + 2 : 8;
-    const int pidx = (7 - lane) * K;          // the lane's first byte, always < NB
-    uint64_t w = 0;                           // bits pidx*8 .. pidx*8+63
-#pragma unroll
-    for (int j = 0; j < NW; ++j) {
-        const int idx0 = pidx + j;
-        w |= (uint64_t) qs[idx0 < NB ? idx0 : idx0 - NB] << (8 * j);
+    constexpr int K = TqInfo<TY>::K, NB = 8 * K;
+    const uint16_t* qs16 = (const uint16_t*) qs;
+    uint64_t w;
+    if constexpr (K == 6) {
+        // pidx = (7 - lane) * 6 is always even; 4 x 16-bit __ldg loads instead of 8 byte loads
+        constexpr int NB16 = NB / 2;   // 24
+        const int p16 = (7 - lane) * 3;
+        const int i3 = p16 + 3 < NB16 ? p16 + 3 : 0;
+        w = (uint64_t) STRATA_TQ_LD16(qs16 + p16)
+          | ((uint64_t) STRATA_TQ_LD16(qs16 + p16 + 1) << 16)
+          | ((uint64_t) STRATA_TQ_LD16(qs16 + p16 + 2) << 32)
+          | ((uint64_t) STRATA_TQ_LD16(qs16 + i3) << 48);
+    } else if constexpr (K == 5) {
+        // need 7 bytes from pidx = (7 - lane) * 5; always contained in 4 x 16-bit aligned words
+        constexpr int NB16 = NB / 2;   // 20
+        const int pidx = (7 - lane) * 5;
+        const int b16 = pidx >> 1;
+        const int i1 = b16 + 1 < NB16 ? b16 + 1 : b16 + 1 - NB16;
+        const int i2 = b16 + 2 < NB16 ? b16 + 2 : b16 + 2 - NB16;
+        const int i3 = b16 + 3 < NB16 ? b16 + 3 : b16 + 3 - NB16;
+        const uint64_t raw = (uint64_t) STRATA_TQ_LD16(qs16 + b16)
+                           | ((uint64_t) STRATA_TQ_LD16(qs16 + i1) << 16)
+                           | ((uint64_t) STRATA_TQ_LD16(qs16 + i2) << 32)
+                           | ((uint64_t) STRATA_TQ_LD16(qs16 + i3) << 48);
+        w = raw >> ((pidx & 1) << 3);
+    } else {
+        // K == 7: 8 states need bits 0..63 (state 0 is bits 49..63 = 15 bits; bit 64 is masked out by TQ_STATE_MASK)
+        constexpr int NB16 = NB / 2;   // 28
+        const int pidx = (7 - lane) * 7;
+        const int b16 = pidx >> 1;
+        const int i1 = b16 + 1 < NB16 ? b16 + 1 : b16 + 1 - NB16;
+        const int i2 = b16 + 2 < NB16 ? b16 + 2 : b16 + 2 - NB16;
+        const int i3 = b16 + 3 < NB16 ? b16 + 3 : b16 + 3 - NB16;
+        const int i4 = b16 + 4 < NB16 ? b16 + 4 : b16 + 4 - NB16;
+        const uint64_t raw = (uint64_t) STRATA_TQ_LD16(qs16 + b16)
+                           | ((uint64_t) STRATA_TQ_LD16(qs16 + i1) << 16)
+                           | ((uint64_t) STRATA_TQ_LD16(qs16 + i2) << 32)
+                           | ((uint64_t) STRATA_TQ_LD16(qs16 + i3) << 48);
+        const uint32_t b8 = STRATA_TQ_LD8(qs + (i4 << 1));
+        w = (pidx & 1) ? ((raw >> 8) | ((uint64_t) b8 << 56)) : raw;
     }
-    const int i8 = pidx + 8;
-    const uint32_t hi = K == 7 ? (uint32_t) qs[i8 < NB ? i8 : i8 - NB] : 0u;   // the 65th bit
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int sh = (7 - i) * K;                               // 0 .. 7K (<= 49)
-        const uint32_t lo = (uint32_t) (w >> sh);
-        const uint32_t top = sh > 48 ? (uint32_t) (hi << (64 - sh)) : 0u;
-        s[i] = (lo | top) & 0xFFFFu;
+        s[i] = (uint32_t) (w >> sh) & TQ_STATE_MASK;
     }
 }
 // The per-state form: 3 byte loads and a shift, no window.  Used by dq_tqp (the f16 expert uploads), which
@@ -878,19 +907,21 @@ __device__ __forceinline__ void tqp_states8_cheap(const uint8_t* __restrict__ qs
         s[i] = (w >> (off & 7)) & 0xFFFFu;
     }
 }
-template<int TY>
-__device__ __forceinline__ TqLane tq_load_tqp(const void* __restrict__ vbq, int kbx, int iqs) {
+template<int TY, bool STAGED = false>
+__device__ __forceinline__ TqLane tq_load_tqp(const void* __restrict__ vbq, int kbx, int iqs,
+                                              const uint16_t* __restrict__ s_lut = nullptr) {
     const auto* b = (const typename TqInfo<TY>::block_t*) vbq + kbx;
     uint32_t s[8];
     tqp_states8<TY>(b->qs, iqs / 4, s);
     TqLane r;
+    const uint16_t* lut = STAGED ? s_lut : tq_lut_i8;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {   // two steps (2+2 weights) per int
         const uint32_t x0 = (s[2 * i] & TQ_STATE_MASK) * 0x9e3779b1u;
         const uint32_t x1 = (s[2 * i + 1] & TQ_STATE_MASK) * 0x9e3779b1u;
-        r.q[i] = (int) ((uint32_t) tq_lut_i8[x0 >> 21] | ((uint32_t) tq_lut_i8[x1 >> 21] << 16));
+        r.q[i] = (int) ((uint32_t) lut[x0 >> 21] | ((uint32_t) lut[x1 >> 21] << 16));
     }
-    r.d = tq_h2f(b->d);
+    r.d = tq_h2f(STRATA_TQ_LD16(&b->d));
     return r;
 }
 template<int TY>
@@ -1041,7 +1072,7 @@ template<int TY> inline bool split_off() {
         return !strata::core::rdna23_active();
     }
 }
-template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
+template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146 || TY == 147 || TY == 148 || TY == 149);
 // the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29 || kTqType<TY>);
 
@@ -1781,9 +1812,9 @@ template<> struct Split<146> : SplitTq<146> {};
 // callers re-decoded the lane once per activation.
 template<int TY> struct SplitTqp {
     using W = TqLane;
-    template<bool STAGE_GRID = false>   // (no grid table to stage: the codebook is read where it is)
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
-        return tq_load_tqp<TY>(vbq, kbx, iqs);
+    template<bool STAGE_GRID = false>   // STAGE_GRID: the codebook in shared memory (s_grid, see stage_iq_grid)
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
+        return tq_load_tqp<TY, STAGE_GRID>(vbq, kbx, iqs, (const uint16_t*) s_grid);
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) { return tq_apply(r, bq8_1, iqs); }
 };
@@ -2341,7 +2372,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
-    if constexpr (SUB16 && (TG == 144 || TG == 145)) {
+    if constexpr (SUB16 && (TG == 144 || TG == 145 || TG == 147 || TG == 148 || TG == 149)) {
         if (nb * Fmt<TG>::ipb == 160) {   // the trellis rows (tq_sub8_on): 160 dots at n_embd 2560, 8 lanes a row
             const int subwarp = threadIdx.x >> 3, t = threadIdx.x & 7;
             const int row = blockIdx.x * 32 + subwarp;            // 0 .. 2*n_ff
@@ -3382,6 +3413,50 @@ __global__ void quantize_q8_1_kernel(const float* x_, block_q8_1* y_, long long 
 // kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
 // sum, as it could not when it went through memory (CUDA: __fmul_rn; HIP's __fmul_rn is a plain product, so there
 // the product is written here under contract(off)) - then q8_1_store unchanged: the same blocks, bit for bit.
+// Fused SwiGLU + Hadamard-128 + Q8_1 quantization over active entries [grp_start[0], grp_start[*n_groups]):
+// replaces swiglu_entries_kernel + hadamard_rows(128) + quantize_q8_1_kernel (3 launches & 2 global h round-trips)
+// with 1 launch and zero h memory traffic; bitwise identical to the three separate kernels.
+__global__ void __launch_bounds__(128) swiglu_had128_q8_1_entries_kernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+    int n_ff, const float* __restrict__ signs, float scale, block_q8_1* __restrict__ hq) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int e0 = grp_start[0], e1 = grp_start[*n_groups];
+    const int e = e0 + (int) blockIdx.y;
+    if (e >= e1) return;
+    __shared__ float hbuf[128];
+    const int i = threadIdx.x;
+    const int col = (int) blockIdx.x * 128 + i;
+    const long long at = (long long) e * n_ff + col;
+    const float g = gate[at];
+#if defined(__HIPCC__)
+    float v = (g / (1.0f + __expf(-g))) * up[at];
+    if (signs) v = v * signs[col];
+#else
+    float v = __fmul_rn(g / (1.0f + __expf(-g)), up[at]);
+    if (signs) v = __fmul_rn(v, signs[col]);
+#endif
+    hbuf[i] = v;
+#pragma unroll
+    for (int len = 1; len < 128; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hbuf[i], c = hbuf[i + len];
+            hbuf[i] = a + c;
+            hbuf[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+#if defined(__HIPCC__)
+    const float y = hbuf[i] * scale;
+#else
+    const float y = __fmul_rn(hbuf[i], scale);
+#endif
+    q8_1_store(y, hq, at);
+}
+
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* __restrict__ gate,
                                                                   const float* __restrict__ up,
                                                                   const int32_t* __restrict__ grp_start,
@@ -4852,7 +4927,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels || split_off<TG>()) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if constexpr (kStageIqGrid<TG>) {
-        if constexpr (TG == 144 || TG == 145) {   // tq_sub8_on: the 8-lane trellis rows, 32 rows a block
+        if constexpr (TG == 144 || TG == 145 || TG == 147 || TG == 148 || TG == 149) {   // tq_sub8_on: the 8-lane trellis rows, 32 rows a block
             if (tq_sub8_on() && (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb == 160) {
                 dim3 g8 = grid;
                 g8.x = (unsigned) ((2 * L.n_ff + 31) / 32);
@@ -7988,8 +8063,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool sw_v1 = v1;
 #endif
-    // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
-    if (sw_v1 || L.had_block > 0) {
+    // APR: Hadamard-folded down weights take the rotated h; fuse SwiGLU + FWHT-128 + Q8_1 when had_block == 128
+    if (!sw_v1 && L.had_block == 128 && (L.n_ff % 128) == 0 && cap_entries <= 65535) {
+        swiglu_had128_q8_1_entries_kernel<<<dim3((unsigned) (L.n_ff / 128), (unsigned) cap_entries), 128, 0, s>>>(
+            gate, up, grp_start, n_groups, (int) L.n_ff, L.d_signs, 1.0f / std::sqrt(128.0f), hq);
+    } else if (sw_v1 || L.had_block > 0) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         if (L.had_block > 0)   // APR: the down weights are Hadamard-folded, so is their input (in place, every entry row)
             hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
@@ -8001,7 +8079,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
-    const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
+    const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146 || L.d_type == 147 || L.d_type == 148 || L.d_type == 149) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
