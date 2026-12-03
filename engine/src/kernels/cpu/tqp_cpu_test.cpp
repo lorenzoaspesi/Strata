@@ -15,6 +15,7 @@
 
 #include "tq_states.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -218,12 +219,36 @@ void check_type(int type, bool reference) {
     }
 }
 
+void bench_cpu() {
+    std::printf("\n--bench: microseconds per call (640 x 2560, single thread)\n");
+    for (int type : {144, 147, 148, 149}) {
+        Case c(type, 640, 2560, 2000u + (uint32_t) type);
+        std::vector<float> out((size_t) NT * c.rows);
+        float* op[NT];
+        for (int t = 0; t < NT; ++t) op[t] = out.data() + (size_t) t * c.rows;
+        std::printf("BENCH cpu type %d:", type);
+        for (int nt : {1, 2, 4, 8}) {
+            tq_rows(TqIsa::avx2, type, c.w.data(), c.rb, c.n, c.ap, nt, op, 0, c.rows);
+            const int it = nt == 1 ? 60 : 30;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < it; ++i)
+                tq_rows(TqIsa::avx2, type, c.w.data(), c.rb, c.n, c.ap, nt, op, 0, c.rows);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / it;
+            std::printf("  nt=%d %.0f us", nt, us);
+        }
+        std::printf("\n");
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
     check_predicates();
     for (int type : {147, 148, 149}) check_type(type, true);
     for (int type : {144, 145, 146}) check_type(type, false);
+    if (do_bench) bench_cpu();
     std::printf("tqp_cpu_test: %d failures\n", g_fail);
     return g_fail ? 1 : 0;
 }
