@@ -54,10 +54,9 @@ int pattn_mode() {
 namespace {
 
 constexpr int HD = 256;
-constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;
-static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-              G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-              "qsa_pattn is compiled for core/geometry.hpp");
+constexpr int G = (int) (strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv);
+static_assert(HD == strata::core::kCompiledGeometry.head_dim && (G == 8 || G == 12),
+              "qsa_pattn is compiled for core/geometry.hpp (HD=256, G=8 or G=12)");
 constexpr int CHUNK = 64;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -132,8 +131,12 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // codes and that cell's outputs are not stored (it gets -FLT_MAX).  25 shuffles, 25 adds and 4 selects per pair
 // instead of 2 x (15 + 15 + ~30).
 __device__ __forceinline__ int px_head(int i, int lane) {
-    const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
-    return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    if constexpr (G == 8) {
+        return i ^ ((lane >> 1) & 7);
+    } else {
+        const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+        return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    }
 }
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll
@@ -180,20 +183,33 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 #pragma unroll
             for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
         }
-        float r6[6];
+        if constexpr (G == 8) {
+            float r4[4];
 #pragma unroll
-        for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
-        float r3[3];
+            for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
+            float r2[2];
 #pragma unroll
-        for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
-        const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
-        const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
-        const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
-        const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
-        const bool vmine = h16 ? vb : va;
-        if (even && vmine) {
-            sp[h0][c1] = o0 * scale;
-            if (!h2) sp[h1][c1] = o1 * scale;
+            for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
+            const float r1 = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
+            const float o0 = r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
+            const bool vmine = h16 ? vb : va;
+            if (even && vmine) sp[(lane >> 1) & 7][c1] = o0 * scale;
+        } else {
+            float r6[6];
+#pragma unroll
+            for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
+            float r3[3];
+#pragma unroll
+            for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
+            const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
+            const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
+            const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
+            const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
+            const bool vmine = h16 ? vb : va;
+            if (even && vmine) {
+                sp[h0][c1] = o0 * scale;
+                if (!h2) sp[h1][c1] = o1 * scale;
+            }
         }
         if (lane < G) {
             if (!va) sp[lane][ca] = -FLT_MAX;
@@ -317,16 +333,15 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
+            const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
             float ww[G];
-            if constexpr (G == 12) {   // Flash-Next: the three float4 loads this kernel has always had
-                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-                const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-                const float t12[12] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
 #pragma unroll
-                for (int h = 0; h < 12; ++h) ww[h] = t12[h];
-            } else {                    // other widths (q4_lite: G = 8): plain loads, any G
-#pragma unroll
-                for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
+            for (int q = 0; q < G / 4; ++q) {
+                const float4 wv = w4[q];
+                ww[4 * q + 0] = wv.x;
+                ww[4 * q + 1] = wv.y;
+                ww[4 * q + 2] = wv.z;
+                ww[4 * q + 3] = wv.w;
             }
 #pragma unroll
             for (int h = 0; h < G; ++h) {
