@@ -214,13 +214,26 @@ def read_session_bin_checkpoints(path: str | Path) -> list[int] | None:
         return None
 
 
-def entry_resumable_tokens(entry: dict, prompt_ids: Sequence[int]) -> tuple[int, int]:
+def img_keys_compatible(saved_keys: Sequence[str], prompt_keys: Sequence[str]) -> bool:
+    """True when every image in `saved_keys` matches the leading images of `prompt_keys`."""
+    if not saved_keys:
+        return True
+    return len(prompt_keys) >= len(saved_keys) and all(a == b for a, b in zip(saved_keys, prompt_keys))
+
+
+def entry_resumable_tokens(
+    entry: dict,
+    prompt_ids: Sequence[int],
+    img_keys: Sequence[str] = (),
+) -> tuple[int, int]:
     """Return `(resumable_tokens, raw_lcp)` for `entry` against `prompt_ids`.
 
     Hybrid GDN+QSA models can only resume at `len(entry["tokens"])` (live end) or at an explicit saved
     checkpoint length `ck <= raw_lcp`. When `entry["checkpoints"]` is `None` (unit-test mock blobs), any
     `raw_lcp` is treated as resumable.
     """
+    if not img_keys_compatible(entry.get("img_keys") or (), img_keys):
+        return 0, 0
     tokens = entry["tokens"]
     raw_lcp = lcp_len(tokens, prompt_ids)
     if raw_lcp <= 0:
@@ -312,6 +325,7 @@ class DiskSessionCache:
 
         self.entries: list[dict] = []
         self.live_tokens: list[int] = []
+        self.live_img_keys: list[str] = []
         self.live_prompt_len: int = 0
         self.live_checkpoints: list[int] | None = []
         self.live_unindexed_ram_ckpts: bool = False
@@ -511,6 +525,9 @@ class DiskSessionCache:
             }
             if ckpts is not None:
                 entry_rec["checkpoints"] = ckpts
+            raw_ik = item.get("img_keys")
+            if isinstance(raw_ik, list) and raw_ik and all(isinstance(k, str) and k for k in raw_ik):
+                entry_rec["img_keys"] = list(raw_ik)
             valid.append(entry_rec)
             referenced_files.add(fname)
 
@@ -664,6 +681,7 @@ class DiskSessionCache:
         cur_gen = int(getattr(svc.engine, "gen", 0) or 0)
         if cur_gen != self.live_gen:
             self.live_tokens = []
+            self.live_img_keys = []
             self.live_prompt_len = 0
             self.live_checkpoints = []
             self.live_unindexed_ram_ckpts = False
@@ -674,6 +692,7 @@ class DiskSessionCache:
 
     def invalidate_live(self) -> None:
         self.live_tokens = []
+        self.live_img_keys = []
         self.live_prompt_len = 0
         self.live_checkpoints = []
         self.live_unindexed_ram_ckpts = False
@@ -683,8 +702,8 @@ class DiskSessionCache:
             self._idle_deadline = None
         self._publish_view()
 
-    def _live_resumable_tokens(self, prompt_ids: Sequence[int]) -> tuple[int, int]:
-        if not self.live_tokens:
+    def _live_resumable_tokens(self, prompt_ids: Sequence[int], img_keys: Sequence[str] = ()) -> tuple[int, int]:
+        if not self.live_tokens or not img_keys_compatible(self.live_img_keys, img_keys):
             return 0, 0
         raw_lcp = lcp_len(self.live_tokens, prompt_ids)
         if raw_lcp <= 0:
@@ -726,7 +745,12 @@ class DiskSessionCache:
             self._save_live_locked(svc, reason="switch", recover_dead=True)
         self.invalidate_live()
 
-    def before_generate(self, svc, prompt_ids: list[int]) -> dict | None:
+    def before_generate(
+        self,
+        svc,
+        prompt_ids: list[int],
+        img_keys: Sequence[str] | None = None,
+    ) -> dict | None:
         if (
             not self.enabled
             or getattr(svc.engine, "batch", 0)
@@ -739,11 +763,12 @@ class DiskSessionCache:
             self._idle_deadline = None
 
         self._sync_engine_gen(svc)
-        live_reuse, live_lcp = self._live_resumable_tokens(prompt_ids)
+        p_imgs = [str(k) for k in (img_keys or ())]
+        live_reuse, live_lcp = self._live_resumable_tokens(prompt_ids, p_imgs)
 
         ranked: list[tuple[int, int, dict]] = []
         for entry in self.entries:
-            reuse_len, raw_lcp = entry_resumable_tokens(entry, prompt_ids)
+            reuse_len, raw_lcp = entry_resumable_tokens(entry, prompt_ids, p_imgs)
             if reuse_len >= MIN_RESTORE_GAIN:
                 ranked.append((reuse_len, raw_lcp, entry))
         ranked.sort(key=lambda item: (item[0], item[1], -len(item[2]["tokens"]), item[2]["last_used"]), reverse=True)
@@ -751,7 +776,7 @@ class DiskSessionCache:
         if ranked and (ranked[0][0] - live_reuse) >= MIN_RESTORE_GAIN:
             if self.live_dirty and len(self.live_tokens) >= MIN_SAVE_TOKENS:
                 self._save_live_locked(svc, reason="switch", recover_dead=True)
-                live_reuse, live_lcp = self._live_resumable_tokens(prompt_ids)
+                live_reuse, live_lcp = self._live_resumable_tokens(prompt_ids, p_imgs)
 
             stale_files: set[str] = set()
             restored_summary: dict | None = None
@@ -792,6 +817,7 @@ class DiskSessionCache:
                 now_ts = time.time()
                 entry["last_used"] = now_ts
                 self.live_tokens = list(entry["tokens"])
+                self.live_img_keys = list(entry.get("img_keys") or ())
                 self.live_prompt_len = int(entry.get("prompt_len") or len(self.live_tokens))
                 entry_ckpts = entry.get("checkpoints")
                 self.live_checkpoints = list(entry_ckpts) if isinstance(entry_ckpts, list) else None
@@ -840,6 +866,7 @@ class DiskSessionCache:
         # `live_prompt_len` even though `live_tokens` also contains Turn N's `<think>` + answer tokens.
         continuing_live = (
             self.live_prompt_len > 0
+            and img_keys_compatible(self.live_img_keys, p_imgs)
             and live_lcp >= max(0, self.live_prompt_len - THINK_STRIP_SLACK)
             and len(prompt_ids) > self.live_prompt_len
         )
@@ -860,6 +887,7 @@ class DiskSessionCache:
         *,
         ok: bool,
         prompt_len: int | None = None,
+        img_keys: Sequence[str] | None = None,
     ) -> None:
         if (
             not self.enabled
@@ -874,9 +902,14 @@ class DiskSessionCache:
             return
 
         self.live_gen = int(getattr(svc.engine, "gen", 0) or 0)
-        saved_base = min(self.last_saved_len, lcp_len(full_tokens, self.live_tokens)) if self.last_saved_len > 0 else 0
+        p_imgs = [str(k) for k in (img_keys or ())]
+        if self.last_saved_len > 0 and img_keys_compatible(self.live_img_keys, p_imgs):
+            saved_base = min(self.last_saved_len, lcp_len(full_tokens, self.live_tokens))
+        else:
+            saved_base = 0
 
         self.live_tokens = list(full_tokens)
+        self.live_img_keys = p_imgs
         self.live_prompt_len = (
             len(self.live_tokens) if prompt_len is None else max(0, min(int(prompt_len), len(self.live_tokens)))
         )
@@ -965,6 +998,8 @@ class DiskSessionCache:
         cur_prompt_len = self.live_prompt_len or len(self.live_tokens)
         superseded: set[str] = set()
         for existing in self.entries:
+            if not img_keys_compatible(existing.get("img_keys") or (), self.live_img_keys):
+                continue
             common = lcp_len(existing["tokens"], self.live_tokens)
             existing_len = len(existing["tokens"])
             existing_prompt_len = int(existing.get("prompt_len") or existing_len)
@@ -999,6 +1034,8 @@ class DiskSessionCache:
         }
         if saved_ckpts is not None:
             new_entry["checkpoints"] = saved_ckpts
+        if self.live_img_keys:
+            new_entry["img_keys"] = list(self.live_img_keys)
         self.entries.append(new_entry)
         self._evict_to_budget()
         self._write_index()

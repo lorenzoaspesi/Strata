@@ -6844,10 +6844,16 @@ class Service:
                         if self.disk_cache is not None:
                             with self.status_lock:
                                 st.update(busy=True, phase="checking disk cache")
-                            if emb or dc_skip:
+                            dc_can_cache = (
+                                not dc_skip
+                                and (not emb or bool(img_keys))
+                                and not hy4_images
+                                and not inkling_images
+                            )
+                            if not dc_can_cache:
                                 self.disk_cache.before_multimodal(self)
                             else:
-                                self.disk_cache.before_generate(self, ids)
+                                self.disk_cache.before_generate(self, ids, img_keys=img_keys if emb else None)
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -7242,14 +7248,21 @@ class Service:
                     raise
                 finally:
                     if not par and self.disk_cache is not None:
-                        if emb or dc_skip:
+                        dc_can_cache = (
+                            not dc_skip
+                            and (not emb or bool(img_keys))
+                            and not hy4_images
+                            and not inkling_images
+                        )
+                        if not dc_can_cache:
                             if dc_started:
                                 self.disk_cache.invalidate_live()
                         elif dc_started and not timed_out and not admission_rejected:
                             _dc_ok = (dc_ran and finish in ("stop", "length") and not nonfinite
                                       and not cancel.is_set() and self.loaded())
                             self.disk_cache.after_generate(
-                                self, list(prompt) + list(seg), ok=_dc_ok, prompt_len=len(ids)
+                                self, list(prompt) + list(seg), ok=_dc_ok, prompt_len=len(ids),
+                                img_keys=img_keys if emb else None,
                             )
                         elif not self.loaded():
                             self.disk_cache.invalidate_live()
