@@ -310,7 +310,8 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     if (l < lb || l >= le) continue;
                 }
                 if (is_qkv_gate_name(tensor.name)) {
-                    if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                    const bool is_bf16 = tensor.type == 30;
+                    if (!is_bf16 && !strata::kernels::native_mmvq_supported(tensor.type)) continue;
                     std::string qkv_name, gate_name;
                     qkv_gate_split_names(tensor.name, qkv_name, gate_name);
                     if (!seen.insert(qkv_name).second || !seen.insert(gate_name).second) continue;
@@ -321,6 +322,18 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     }
                     const auto& rq = fq->second;
                     const auto& rg = fg->second;
+                    if (is_bf16) {
+                        if (!rq.quantized() && rq.kind == WeightKind::Bf16InF32 &&
+                            !rg.quantized() && rg.kind == WeightKind::Bf16InF32 &&
+                            tensor.shape.size() == 2 &&
+                            rq.ne0 > 0 && rq.ne0 <= INT_MAX && rq.ne1 > 0 && rq.ne1 <= INT_MAX && rq.ne0 % 32 == 0 &&
+                            rg.ne0 == rq.ne0 && rg.ne1 > 0 && rg.ne1 <= INT_MAX &&
+                            tensor.shape[0] == (uint64_t) rq.ne0 && tensor.shape[1] == (uint64_t) (rq.ne1 + rg.ne1)) {
+                            total += alloc_bytes((uint64_t) rq.ne0 / 32 * 34 * (uint64_t) rq.ne1);
+                            total += alloc_bytes((uint64_t) rg.ne0 / 32 * 34 * (uint64_t) rg.ne1);
+                        }
+                        continue;
+                    }
                     if (!rq.quantized() || !rg.quantized() || tensor.shape.size() != 2 ||
                         rq.ne0 <= 0 || rq.ne0 > INT_MAX || rq.ne1 <= 0 || rq.ne1 > INT_MAX ||
                         rg.ne0 != rq.ne0 || rg.ne1 <= 0 || rg.ne1 > INT_MAX ||
@@ -501,10 +514,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (is_mtp_block(tensor.name, trunk_layers)) continue;
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
-                auto upload_quantized = [&](const std::string& target_name, WeightRef& ref, const void* src_ptr) -> bool {
+                auto upload_quantized = [&](const std::string& target_name, WeightRef& ref, const void* src_ptr, int qtype) -> bool {
                     const auto bytes = strata::kernels::native_mmvq_weight_bytes(
-                        tensor.type, (int) ref.ne0, (int) ref.ne1);
-                    const bool do_inplace = tensor.type == 8 && target_name != "blk.1.ple_key.weight" &&
+                        qtype, (int) ref.ne0, (int) ref.ne1);
+                    const bool do_inplace = qtype == 8 && target_name != "blk.1.ple_key.weight" &&
                                             strata::kernels::native_q8_0_inplace_enabled() &&
                                             strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
                     void* allocation = nullptr;
@@ -533,7 +546,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         }
                     }
                     DevicePtr packed;
-                    if (!do_inplace && tensor.type == 8 && target_name != "blk.1.ple_key.weight" &&
+                    if (!do_inplace && qtype == 8 && target_name != "blk.1.ple_key.weight" &&
                         strata::kernels::native_q8_0_packed_enabled() &&
                         strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                         std::vector<uint8_t> host(bytes);
@@ -549,14 +562,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         }
                     }
                     if (strata::core::manifest::enabled()) {
-                        strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
+                        strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) qtype), 1, bytes);
                         if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                     }
-                    pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+                    pending.push_back(Pending{&ref, qtype, bytes, std::move(data), std::move(packed), do_inplace});
                     return true;
                 };
                 if (is_qkv_gate_name(tensor.name)) {
-                    if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                    const bool is_bf16 = tensor.type == 30;
+                    if (!is_bf16 && !strata::kernels::native_mmvq_supported(tensor.type)) continue;
                     std::string qkv_name, gate_name;
                     qkv_gate_split_names(tensor.name, qkv_name, gate_name);
                     if (!seen.insert(qkv_name).second || !seen.insert(gate_name).second) {
@@ -569,6 +583,23 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     auto& rq = fq->second;
                     auto& rg = fg->second;
                     if (rq.native_data || rg.native_data) { err = "native dense: override already attached"; return false; }
+                    if (is_bf16) {
+                        if (!rq.quantized() && rq.kind == WeightKind::Bf16InF32 &&
+                            !rg.quantized() && rg.kind == WeightKind::Bf16InF32 &&
+                            tensor.shape.size() == 2 &&
+                            rq.ne0 > 0 && rq.ne0 <= INT_MAX && rq.ne1 > 0 && rq.ne1 <= INT_MAX && rq.ne0 % 32 == 0 &&
+                            rg.ne0 == rq.ne0 && rg.ne1 > 0 && rg.ne1 <= INT_MAX &&
+                            tensor.shape[0] == (uint64_t) rq.ne0 && tensor.shape[1] == (uint64_t) (rq.ne1 + rg.ne1)) {
+                            const uint16_t* bf_base = (const uint16_t*) gguf.tensor_data(tensor);
+                            const uint64_t nq = (uint64_t) rq.ne0 * (uint64_t) rq.ne1;
+                            const uint64_t ng = (uint64_t) rg.ne0 * (uint64_t) rg.ne1;
+                            const std::vector<uint8_t> q8_qkv = q8_0_of_bf16(bf_base, nq);
+                            const std::vector<uint8_t> q8_gate = q8_0_of_bf16(bf_base + nq, ng);
+                            if (!upload_quantized(qkv_name, rq, q8_qkv.data(), 8)) return false;
+                            if (!upload_quantized(gate_name, rg, q8_gate.data(), 8)) return false;
+                        }
+                        continue;
+                    }
                     if (!rq.quantized() || !rg.quantized() || tensor.shape.size() != 2 ||
                         rq.ne0 <= 0 || rq.ne0 > INT_MAX || rq.ne1 <= 0 || rq.ne1 > INT_MAX ||
                         rg.ne0 != rq.ne0 || rg.ne1 <= 0 || rg.ne1 > INT_MAX ||
@@ -577,8 +608,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
                     const uint8_t* base_ptr = (const uint8_t*) gguf.tensor_data(tensor);
                     const uint64_t qkv_bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) rq.ne0, (int) rq.ne1);
-                    if (!upload_quantized(qkv_name, rq, base_ptr)) return false;
-                    if (!upload_quantized(gate_name, rg, base_ptr + qkv_bytes)) return false;
+                    if (!upload_quantized(qkv_name, rq, base_ptr, (int) tensor.type)) return false;
+                    if (!upload_quantized(gate_name, rg, base_ptr + qkv_bytes, (int) tensor.type)) return false;
                     continue;
                 }
                 if (!seen.insert(tensor.name).second) {
@@ -616,7 +647,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                if (!upload_quantized(tensor.name, ref, gguf.tensor_data(tensor))) return false;
+                if (!upload_quantized(tensor.name, ref, gguf.tensor_data(tensor), (int) tensor.type)) return false;
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
