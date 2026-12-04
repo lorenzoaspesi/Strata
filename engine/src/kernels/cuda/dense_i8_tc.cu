@@ -12,6 +12,7 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1722,10 +1723,11 @@ __global__ void quantize_f16_to_q8_1_f32_kernel(const uint16_t* __restrict__ x_1
 // ---- Pascal sm_61 dp4a Dense Prefill GEMM (Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14): 128 rows x 64 tokens, BK=64, 18 KB SMEM (2 CTAs/SM) ----
 // Each thread computes an 8x4 output tile (8 weight rows x 4 tokens = 32 accumulators), cutting global X traffic and LDS
 // reads per dp4a in half relative to 64x64.
-template <int GTYPE>
+template <int GTYPE, bool Q8_PACKED = false>
 __global__ void __launch_bounds__(256, 2) dense_dp4a_prefill_kernel(
     const uint8_t* __restrict__ W, const Q81F32Block* __restrict__ Xq, float* __restrict__ Y,
-    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+    const int8_t* __restrict__ W_qs = nullptr, const __half* __restrict__ W_d = nullptr) {
 #if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610)
     constexpr bool kHasMin = (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K);
     constexpr bool kTwoScale = (GTYPE == kTypeQ6_K);
@@ -1764,11 +1766,19 @@ __global__ void __launch_bounds__(256, 2) dense_dp4a_prefill_kernel(
     const int64_t gt = t0 + loc_r;
     const uint8_t* w_row0 = (gr0 < N) ? (W + (size_t) gr0 * w_row_bytes) : nullptr;
     const uint8_t* w_row1 = (gr1 < N) ? (W + (size_t) gr1 * w_row_bytes) : nullptr;
+    const int8_t* w_qs0 = (Q8_PACKED && gr0 < N) ? (W_qs + (size_t) gr0 * (size_t) K) : nullptr;
+    const int8_t* w_qs1 = (Q8_PACKED && gr1 < N) ? (W_qs + (size_t) gr1 * (size_t) K) : nullptr;
+    const __half* w_d0 = (Q8_PACKED && gr0 < N) ? (W_d + (size_t) gr0 * (size_t) nb_k) : nullptr;
+    const __half* w_d1 = (Q8_PACKED && gr1 < N) ? (W_d + (size_t) gr1 * (size_t) nb_k) : nullptr;
     const Q81F32Block* x_row = (gt < T) ? (Xq + (size_t) gt * nb_k) : nullptr;
 
-    auto load_w_half = [&](const uint8_t* w_row, int dst_r, int64_t kb) {
+    auto load_w_half = [&](const uint8_t* w_row, const int8_t* w_qs, const __half* w_d, int dst_r, int64_t kb) {
         if (w_row != nullptr && kb + loc_b < nb_k) {
-            if constexpr (GTYPE == kTypeQ8_0) {
+            if constexpr (GTYPE == kTypeQ8_0 && Q8_PACKED) {
+                const int4 v = __ldg(reinterpret_cast<const int4*>(w_qs + (size_t) (kb + loc_b) * 32u + half * 16));
+                *reinterpret_cast<int4*>(&s_W[dst_r][loc_b * 8 + half * 4]) = v;
+                if (half == 0) s_Wd[dst_r][loc_b] = __half2float(__ldg(w_d + (kb + loc_b)));
+            } else if constexpr (GTYPE == kTypeQ8_0) {
                 const uint8_t* bp = w_row + (size_t) (kb + loc_b) * 34u;
                 const uint8_t* qp = bp + 2 + half * 16;
                 const int4 v = make_int4((int) ld32_b2(qp + 0), (int) ld32_b2(qp + 4),
@@ -1844,8 +1854,8 @@ __global__ void __launch_bounds__(256, 2) dense_dp4a_prefill_kernel(
     };
 
     for (int64_t kb = 0; kb < nb_k; kb += 2) {
-        load_w_half(w_row0, loc_r, kb);
-        load_w_half(w_row1, 64 + loc_r, kb);
+        load_w_half(w_row0, w_qs0, w_d0, loc_r, kb);
+        load_w_half(w_row1, w_qs1, w_d1, 64 + loc_r, kb);
 
         // Load 64x2 Q8_1_F32 activation blocks -> s_X, s_Xd (, s_Xs)
         if (x_row != nullptr && kb + loc_b < nb_k) {
@@ -2092,7 +2102,19 @@ bool dense_dp4a_prefill(const uint16_t* X_16, int ggml_type, const void* W_block
     if (gy > 65535u) return false;
     const auto* w = reinterpret_cast<const uint8_t*>(W_blocks);
     switch (ggml_type) {
-        case kTypeQ8_0: dense_dp4a_prefill_kernel<kTypeQ8_0><<<dim3(gx, gy), 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeQ8_0: {
+            const int8_t* pqs = nullptr;
+            const void* pd = nullptr;
+            int pn_in = 0, pn_out = 0;
+            if (native_q8_0_packed_lookup(W_blocks, &pqs, &pd, &pn_in, &pn_out) &&
+                pn_in == K && pn_out == N) {
+                dense_dp4a_prefill_kernel<kTypeQ8_0, true><<<dim3(gx, gy), 256, 0, s>>>(
+                    w, xq, Y, T, N, K, ldy, beta, pqs, reinterpret_cast<const __half*>(pd));
+            } else {
+                dense_dp4a_prefill_kernel<kTypeQ8_0, false><<<dim3(gx, gy), 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta);
+            }
+            break;
+        }
         case kTypeQ4_K: dense_dp4a_prefill_kernel<kTypeQ4_K><<<dim3(gx, gy), 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeQ5_K: dense_dp4a_prefill_kernel<kTypeQ5_K><<<dim3(gx, gy), 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeQ6_K: dense_dp4a_prefill_kernel<kTypeQ6_K><<<dim3(gx, gy), 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
