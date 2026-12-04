@@ -1186,6 +1186,69 @@ class StrataControlIntegrationTests(unittest.TestCase):
         self.assertEqual(cache2.metrics_view()["last_event"]["reused_tokens"], 1600)
         self.assertEqual(cache2.metrics_view()["last_event"]["tokens"], 4000)
 
+    def test_multimodal_img_keys_save_restore_and_isolation(self):
+        cache_dir = self.root / "mm-cache"
+        cache = DiskSessionCache.from_config(str(cache_dir), 1, idle_save_s=300.0)
+        self.addCleanup(cache.close)
+
+        calls: list[tuple[str, str]] = []
+
+        class StubEngine:
+            batch = 0
+            gen = 1
+
+            def session_file(self, action: str, path: str) -> dict:
+                calls.append((action, path))
+                if action == "save":
+                    Path(path).write_bytes(b"X" * 2048)
+                    return {"tokens": 2000, "bytes": 2048, "ms": 5.0}
+                return {"tokens": 2000, "bytes": 2048, "ms": 4.0}
+
+        class StubSvc:
+            engine = StubEngine()
+
+            def loaded(self) -> bool:
+                return True
+
+        svc = StubSvc()
+        img_conv = [100 + (i % 50) for i in range(2000)]
+        text_conv = [500 + (i % 50) for i in range(1800)]
+
+        # Turn 1: multimodal conversation with image key "imgA"
+        self.assertIsNone(cache.before_generate(svc, img_conv, img_keys=["imgA"]))
+        cache.after_generate(svc, img_conv + [999] * 20, ok=True, prompt_len=len(img_conv), img_keys=["imgA"])
+        self.assertEqual(cache.live_img_keys, ["imgA"])
+
+        # Switch to text-only conversation -> triggers save of multimodal session with img_keys=["imgA"]
+        self.assertIsNone(cache.before_generate(svc, text_conv))
+        self.assertEqual(cache.saves, 1)
+        self.assertEqual(cache.entries[0].get("img_keys"), ["imgA"])
+        cache.after_generate(svc, text_conv + [888] * 20, ok=True, prompt_len=len(text_conv))
+
+        # Request with SAME tokens as img_conv but DIFFERENT image ("imgB") -> MUST NOT restore!
+        self.assertIsNone(cache.before_generate(svc, img_conv + [777] * 50, img_keys=["imgB"]))
+        self.assertEqual(cache.restores, 0)
+
+        # Request with SAME tokens as img_conv and NO images -> MUST NOT restore!
+        self.assertIsNone(cache.before_generate(svc, img_conv + [777] * 50))
+        self.assertEqual(cache.restores, 0)
+
+        # Request with SAME tokens + SAME image ("imgA") -> MUST restore!
+        res = cache.before_generate(svc, img_conv + [999] * 20 + [333] * 50, img_keys=["imgA"])
+        self.assertIsNotNone(res)
+        self.assertEqual(cache.restores, 1)
+        self.assertEqual(cache.live_img_keys, ["imgA"])
+
+        # Reload index from disk -> img_keys persisted
+        cache2 = DiskSessionCache.from_config(str(cache_dir), 1, idle_save_s=300.0)
+        self.addCleanup(cache2.close)
+        img_entries = [e for e in cache2.entries if e.get("img_keys") == ["imgA"]]
+        self.assertEqual(len(img_entries), 1)
+        # Continuation adding a second image ("imgA", "imgB") also restores!
+        res2 = cache2.before_generate(svc, img_conv + [999] * 20 + [444] * 50, img_keys=["imgA", "imgB"])
+        self.assertIsNotNone(res2)
+        self.assertEqual(cache2.restores, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
