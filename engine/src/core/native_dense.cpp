@@ -250,7 +250,10 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
             if (trunk_layers < 0) trunk_layers = trunk_layers_of(gguf);
             for (const auto& tensor : gguf.tensors()) {
                 if (is_mtp_block(tensor.name, trunk_layers)) continue;
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
+                const bool bf16_ok = tensor.type == 30 && tensor.name != "blk.1.ple_key.weight" &&
+                                     tensor.shape.size() == 2 && tensor.shape[0] % 32 == 0;
+                if (eligible(tensor, include_ple_key) &&
+                    (strata::kernels::native_mmvq_supported(tensor.type) || bf16_ok) &&
                     tensor.shape.size() == 2) {
                     if (is_qkv_gate_name(tensor.name)) {
                         std::string qkv_name, gate_name;
