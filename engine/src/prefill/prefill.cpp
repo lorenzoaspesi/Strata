@@ -7058,8 +7058,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const size_t p_grp_cap = (peer_i8 && P.RP > 0)
                                         ? std::min<size_t>((size_t) MMQ_GROUP, (size_t) std::max(1, P.RP / 2))
                                         : (size_t) MMQ_GROUP;
+#ifdef STRATA_WITH_LOOP
+                                    size_t pk_scan = ps_on ? P.pseq_start[sidx] : 0;
+                                    const size_t pk_end = ps_on ? P.pseq_start[sidx + 1] : 0;
+#else
                                     size_t pk_scan = ps_on ? P.pseq_start[(size_t) l] : 0;
                                     const size_t pk_end = ps_on ? P.pseq_start[(size_t) l + 1] : 0;
+#endif
                                     size_t p_first_idx = 0;
                                     bool p_has_ring = false;
                                     int64_t gr = 0;
