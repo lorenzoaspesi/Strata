@@ -237,6 +237,9 @@ docker run --rm \
             -DSTRATA_NATIVE_EXPERTS=ON \
             -DSTRATA_PORTABLE=ON \
             -DSTRATA_Q6K_EXPERTS=ON \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_SKIP_BUILD_RPATH=OFF \
+            "-DCMAKE_INSTALL_RPATH=\$ORIGIN" \
             "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH}-real;${CUDA_ARCH}-virtual"
 
         . /src/tools/packaging/engine_targets.sh
@@ -263,6 +266,9 @@ docker run --rm \
                 -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
                 -DSTRATA_VISION_CUDA=ON \
                 -DSTRATA_PORTABLE=ON \
+                -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+                -DCMAKE_SKIP_BUILD_RPATH=OFF \
+                "-DCMAKE_INSTALL_RPATH=\$ORIGIN" \
                 "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH}-real;${CUDA_ARCH}-virtual"
             VISION_TARGETS=(strata-vision)
             if [[ "$RUN_TESTS" -eq 1 ]]; then
