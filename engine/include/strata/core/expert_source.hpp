@@ -676,6 +676,7 @@ struct ExpertDispatch {
     bool evict_sync = false;
     bool res_dirty = false;
     std::vector<int32_t> res_dirty_idx;
+    std::mutex* res_dirty_mu = nullptr;   ///< optional mutex guarding res_dirty / res_dirty_idx under pipelined --batch-groups
     /// STRATA_ADAPT_CHECKRES: the device's residency table as read back before the window; a layer with CPU experts
     /// whose routed ids all look resident there publishes no activation (doorbell_publish_res) - counted
     const int32_t* dres_check = nullptr;

@@ -5742,9 +5742,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
                 ++d.fetch_admitted;
-                d.res_dirty = true;
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                {
+                    std::unique_lock<std::mutex> lk;
+                    if (d.res_dirty_mu != nullptr) lk = std::unique_lock<std::mutex>(*d.res_dirty_mu);
+                    d.res_dirty = true;
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                }
                 if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
             }
             for (int64_t i = 0; i < n; ++i)

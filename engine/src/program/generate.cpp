@@ -16085,7 +16085,7 @@ int main(int argc, char** argv) {
         const char* no_pcie_block = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : !split_res_ok ? "a stage has no cache" : peer.valid() ? "--peer-device"
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
-                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
+                              : o.pipeline_windows > 0 ? "--pipeline-windows" : nullptr;
         const char* fetch_off = no_pcie_block != nullptr ? no_pcie_block : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         const bool rdna23_no_pcie = strata::core::rdna23_active_for(primary_device);
@@ -16094,7 +16094,7 @@ int main(int argc, char** argv) {
 #endif
         const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
                                                : (fetch_off == nullptr);
-        if (no_pcie_ok && !multi_gpu && stages.empty() && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+        if (no_pcie_ok && o.batch == 0 && !multi_gpu && stages.empty() && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
@@ -16261,6 +16261,8 @@ int main(int argc, char** argv) {
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
             if (drive.d.evict_sync || drive.d.fetch_admit > 0) {   // a failed upload leaves them to the pre-launch hook
+                std::unique_lock<std::mutex> lk;
+                if (drive.d.res_dirty_mu != nullptr) lk = std::unique_lock<std::mutex>(*drive.d.res_dirty_mu);
                 for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
                 drive.d.res_dirty = true;
             }
@@ -16269,6 +16271,8 @@ int main(int argc, char** argv) {
             agate.active.store(false, std::memory_order_release);   // 0.1.43: the copies have landed (STRATA_ADAPT_OVERLAP)
             aflipped = false;
             if (res_upload() == cudaSuccess) {   // the whole table: the hook has nothing left
+                std::unique_lock<std::mutex> lk;
+                if (drive.d.res_dirty_mu != nullptr) lk = std::unique_lock<std::mutex>(*drive.d.res_dirty_mu);
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
             }
@@ -16301,38 +16305,56 @@ int main(int argc, char** argv) {
             res_back.assign(host_res.size(), 0);
             drive.d.dres_check = res_back.data();
         }
-        // The changed entries go up by a kernel on each card's verifier stream, reading them from mapped memory: a
-        // synchronous upload waits for the copy engine, which the tier's swaps of the round before still hold (~4 ms
-        // on 33 swaps; measured +0.9 ms a chat round).  Too many changes, or no mapped memory: the whole table.
+        // Per-stage disjoint res_patch: under --batch-groups + --layer-split, each GPU stage only reads its own
+        // layer range [lb, le), so each stage patches its own d_res on its own verifier stream right before launch.
         constexpr size_t kResPatchCap = 16384;
-        std::vector<int> res_devs{-1};
-        for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
-                                 ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
-        auto res_sync = [&](bool check, std::string& e) -> bool {
-            if (drive.d.res_dirty) {
-                const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
+        std::mutex res_dirty_mu;
+        const bool stage_res_patch = (serial_windows || piped_groups) && (drive.d.fetch_admit > 0 || drive.d.evict_sync);
+        if (stage_res_patch) drive.d.res_dirty_mu = &res_dirty_mu;
+        const size_t n_res_stages = 1 + stages.size();
+        std::vector<int32_t*> res_pairs_stages(n_res_stages, nullptr);
+        if (stage_res_patch) {
+            res_pairs_stages[0] = res_pairs_alloc(kResPatchCap, {primary_device});
+            for (size_t k = 0; k < stages.size(); ++k)
+                res_pairs_stages[1 + k] = res_pairs_alloc(kResPatchCap, {stages[k]->dev});
+        }
+        auto res_sync_stage = [&](size_t sidx, int64_t lb, int64_t le, int32_t* dev_res, int dev, cudaStream_t cs,
+                                  bool check, std::string& e) -> bool {
+            std::vector<int32_t> local_dirty;
+            {
+                std::lock_guard<std::mutex> lk(res_dirty_mu);
+                if (drive.d.res_dirty && !drive.d.res_dirty_idx.empty()) {
+                    if (n_res_stages == 1) {
+                        local_dirty.swap(drive.d.res_dirty_idx);
+                        drive.d.res_dirty = false;
+                    } else {
+                        std::vector<int32_t> keep;
+                        keep.reserve(drive.d.res_dirty_idx.size());
+                        for (int32_t idx : drive.d.res_dirty_idx) {
+                            const int64_t l = (int64_t) idx / g.n_expert;
+                            if (l >= lb && l < le) local_dirty.push_back(idx);
+                            else keep.push_back(idx);
+                        }
+                        drive.d.res_dirty_idx.swap(keep);
+                        drive.d.res_dirty = !drive.d.res_dirty_idx.empty();
+                    }
+                }
+            }
+            if (!local_dirty.empty() && dev_res != nullptr) {
+                int32_t* pairs = sidx < res_pairs_stages.size() ? res_pairs_stages[sidx] : nullptr;
+                const int64_t n = pairs != nullptr ? res_patch_pairs(local_dirty, host_res, pairs, kResPatchCap) : -1;
                 cudaError_t r = cudaSuccess;
+                const strata::core::OnDevice on(dev);
                 if (n >= 0) {
-                    if (d_res != nullptr) {
-                        const strata::core::OnDevice on0(primary_device);
-                        strata::kernels::res_patch(d_res, res_pairs, (int) n, ver.stream());
-                        r = cudaGetLastError();
-                    }
-                    for (size_t k = 0; k < stages.size() && r == cudaSuccess; ++k) {
-                        const strata::core::OnDevice on(stages[k]->dev);
-                        strata::kernels::res_patch(stages[k]->d_res, res_pairs, (int) n, stages[k]->ver.stream());
-                        r = cudaGetLastError();
-                    }
+                    strata::kernels::res_patch(dev_res, pairs, (int) n, cs);
+                    r = cudaGetLastError();
                 } else {
-                    r = res_upload();
+                    r = cudaMemcpyAsync(dev_res, host_res.data(), host_res.size() * 4, cudaMemcpyHostToDevice, cs);
                 }
                 if (r != cudaSuccess) {
                     e = std::string("the residency table update failed: ") + cudaGetErrorString(r);
                     return false;
                 }
-                drive.d.res_dirty = false;
-                drive.d.res_dirty_idx.clear();
             }
             if (!check) return true;
             {
@@ -16366,17 +16388,28 @@ int main(int argc, char** argv) {
             strata::core::Verifier& v;
             std::vector<std::unique_ptr<GpuStage>>& stages;
             strata::core::ExpertDispatch& d;
-            int32_t* pairs;
+            std::vector<int32_t*>& pairs;
             ~PreLaunchOff() {
                 v.set_pre_launch(nullptr);
                 for (auto& st : stages) st->ver.set_pre_launch(nullptr);
                 d.dres_check = nullptr;
-                if (pairs != nullptr) cudaFreeHost(pairs);
+                d.res_dirty_mu = nullptr;
+                for (int32_t* p : pairs) if (p != nullptr) cudaFreeHost(p);
             }
-        } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
-            ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
-            for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
+        } pre_launch_off{ver, stages, drive.d, res_pairs_stages};
+        if (stage_res_patch || res_checking) {
+            const int64_t s0_le = stages.empty() ? g.n_layers : split_at[0];
+            ver.set_pre_launch([&, s0_le](cudaStream_t cs, std::string& e) {
+                return res_sync_stage(0, 0, s0_le, d_res, primary_device, cs ? cs : ver.stream(), res_checking, e);
+            });
+            for (size_t k = 0; k < stages.size(); ++k) {
+                const int64_t sk_lb = split_at[k];
+                const int64_t sk_le = k + 1 < stages.size() ? split_at[k + 1] : g.n_layers;
+                GpuStage* sp = stages[k].get();
+                sp->ver.set_pre_launch([&, k, sk_lb, sk_le, sp](cudaStream_t cs, std::string& e) {
+                    return res_sync_stage(1 + k, sk_lb, sk_le, sp->d_res, sp->dev, cs ? cs : sp->ver.stream(), false, e);
+                });
+            }
             if (drive.d.evict_sync && adapt_evict_sync())
                 std::fprintf(stderr, "strata serve: the adaptive tier's evictions reach the device's table before the next "
                                      "window (STRATA_ADAPT_EVICT_SYNC=0: when its copies land)\n");
@@ -16530,8 +16563,12 @@ int main(int argc, char** argv) {
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
-                drive.d.res_dirty = true;
+                {
+                    std::unique_lock<std::mutex> lk;
+                    if (drive.d.res_dirty_mu != nullptr) lk = std::unique_lock<std::mutex>(*drive.d.res_dirty_mu);
+                    for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                    drive.d.res_dirty = true;
+                }
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
                                                             adapt_stream, dma_mode) != cudaSuccess) {
@@ -26790,8 +26827,12 @@ int main(int argc, char** argv) {
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
-                drive.d.res_dirty = true;
+                {
+                    std::unique_lock<std::mutex> lk;
+                    if (drive.d.res_dirty_mu != nullptr) lk = std::unique_lock<std::mutex>(*drive.d.res_dirty_mu);
+                    for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                    drive.d.res_dirty = true;
+                }
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
                                                             adapt_stream, dma_mode) != cudaSuccess) {
