@@ -192,6 +192,10 @@ public:
                                        bool src = true);
     static uint64_t bytes_needed_no_ring(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                          bool src = true);
+    /// Auto-disable 1-layer full-context KV staging in prefill when VRAM is too tight to borrow it
+    /// (STRATA_KV_STAGE=0/1 still overrides).
+    static void set_kv_stage_auto_off(bool off);
+    static bool kv_stage_auto_off();
 
     /// The streamed ring's byte budget as a slot count for this pack (the measured slot count x Q2_0's blob, over
     /// max_blob, never past ring_cap()):

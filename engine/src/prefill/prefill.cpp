@@ -1836,10 +1836,11 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+bool g_kv_stage_auto_off = false;
 bool kv_stage_enabled() {
     const char* e = std::getenv("STRATA_KV_STAGE");
     if (e != nullptr && e[0] != '\0') return e[0] != '0';
-    return true;
+    return !g_kv_stage_auto_off;
 }
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
@@ -4083,6 +4084,8 @@ uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core:
                                         bool src) {
     return bytes_needed(g, ss, chunk, src) - (uint64_t) stage_slots((size_t) chunk) * (uint64_t) MAXBLOB();
 }
+void Prefill::set_kv_stage_auto_off(bool off) { g_kv_stage_auto_off = off; }
+bool Prefill::kv_stage_auto_off() { return g_kv_stage_auto_off; }
 
 int64_t Prefill::ring_default_slots() {
     const int r = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;

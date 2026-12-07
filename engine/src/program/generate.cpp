@@ -849,6 +849,7 @@ struct Options {
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool idx_host = false;             ///< Keep QSA indexer pooled keys in pinned host RAM when KV streaming
+    bool head_host = false;            ///< Keep NativeHead (output.weight) in pinned host RAM to free ~400 MiB VRAM
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -4112,6 +4113,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--idx-host") o.idx_host = true;
+        else if (a == "--head-host") o.head_host = true;
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -5491,6 +5493,24 @@ int main(int argc, char** argv) {
         ld.metal_build = true;   // (Metal's windows hold 8 rows and it has no 12-row window: "metal window: window size out of range")
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+        // Low-VRAM mode (<= 4.5 GiB effective VRAM after --vram-reserve-mib): cap default lookup window from 12 to 4
+        // so Verifier uses kVerifyNarrowT (8) instead of kVerifyLongT (16) and drops the 12-token CUDA graph (~70-80 MiB saved).
+        // Does not fire on 6 GB, 8 GB, or 16 GB (2x P4000) rigs unless --vram-reserve-mib emulates <= 4.5 GiB.
+        if (o.lookup_max_t > 4 && (lme == nullptr || lme[0] == '\0')) {
+            size_t fb_lt = 0, tb_lt = 0;
+            if (cudaMemGetInfo(&fb_lt, &tb_lt) == cudaSuccess) {
+                const uint64_t res_b = (uint64_t) std::max<int64_t>(o.vram_reserve_mib, 0) << 20;
+                const uint64_t eff_total = (uint64_t) tb_lt > res_b ? (uint64_t) tb_lt - res_b : 0;
+                if (eff_total < (4608ull << 20)) {
+                    o.lookup_max_t = 4;
+                    std::fprintf(stderr, "strata generate: low-VRAM mode (%.1f GiB effective): capping --lookup-max-t to 4 "
+                                         "(saves verify arena + 12-token graph VRAM; --lookup-max-t N overrides)\n",
+                                 (double) eff_total / 1073741824.0);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
     }
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
@@ -10134,8 +10154,9 @@ int main(int argc, char** argv) {
         // SHORT OF VRAM: THE OUTPUT HEAD ON THE HOST, LAST.  When every step above left the cache no slot (4 requests at 128K on an 8 GB card: the sessions and the weights
         // leave 0.63 GiB after the head, and the cache needs 543 MiB beside a reserve), the head (0.41 GiB) moves to mapped pinned host memory and every logits row reads it
         // over PCIe: decode is about 3x slower (12.7 against 36.1 tok/s per user, 2 requests on a 12 GB mimic), but the start works.  Only a card that would otherwise
-        // refuse; STRATA_HEAD_HOST_OFF=1 keeps the refusal.
-        if (o.expert_cache == 0 && native_head.loaded() && !native_head.on_host() && !o.vram_reserve_given && !multi_gpu && stages.empty() &&
+        // refuse (or explicit --head-host / STRATA_HEAD_HOST=1); STRATA_HEAD_HOST_OFF=1 keeps the refusal.
+        const bool head_host_asked = o.head_host || (std::getenv("STRATA_HEAD_HOST") != nullptr && std::getenv("STRATA_HEAD_HOST")[0] == '1');
+        if ((o.expert_cache == 0 || head_host_asked) && native_head.loaded() && !native_head.on_host() && !multi_gpu && stages.empty() &&
             std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
             std::string herr;
             if (native_head.to_host(herr)) {
@@ -10143,7 +10164,7 @@ int main(int argc, char** argv) {
                 strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
                 int64_t s4 = a2.slots;
                 if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
-                if (s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
+                if (!o.vram_reserve_given && s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
                     const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
                     if (fit_mib >= kSmallReserveMib) {
                         const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
@@ -10158,6 +10179,20 @@ int main(int argc, char** argv) {
                                      "every logits row: decode is slower; the cache is now %d slots\n", (unsigned long long) (native_head.weight_bytes() >> 20), o.expert_cache);
             } else {
                 std::fprintf(stderr, "strata generate: short of GPU memory: the output head stays in VRAM (%s)\n", herr.empty() ? "type or build not movable" : herr.c_str());
+            }
+        }
+        // Auto-disable 1-layer full-context KV staging in prefill ONLY when m.stage + base prefill buffers would
+        // exceed the expert cache borrow budget (e.g., 512K-1M on 4 GB). Never fires on 8 GB / 16 GB or 256K q4_0 on 4 GB.
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1 && std::getenv("STRATA_KV_STAGE") == nullptr) {
+            const auto& q0 = ss.qsa_states[ss.qsa_primary()];
+            const auto qs = strata::core::qsa_shapes(g);
+            const uint64_t stage_b = (uint64_t) q0.n_pages * strata::kernels::kv_block_bytes(qs, strata::core::qsa_kv_format(q0));
+            const uint64_t cache_b = o.expert_cache > 0 ? (uint64_t) o.expert_cache * (uint64_t) blob : 0;
+            if (pf_borrow && cache_b > 0 && (stage_b + (256ull << 20) > cache_b)) {
+                strata::prefill::Prefill::set_kv_stage_auto_off(true);
+                std::fprintf(stderr, "strata generate: tight VRAM (%llu MiB expert cache): disabling prefill KV staging "
+                                     "(saved %llu MiB; STRATA_KV_STAGE=1 forces it)\n",
+                             (unsigned long long) (cache_b >> 20), (unsigned long long) (stage_b >> 20));
             }
         }
         if (o.expert_cache == 0 && native_pack && !profile.empty() && !o.no_pool && !multi_gpu && stages.empty() &&
