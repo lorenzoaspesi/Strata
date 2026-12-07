@@ -1836,10 +1836,15 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+bool kv_stage_enabled() {
+    const char* e = std::getenv("STRATA_KV_STAGE");
+    if (e != nullptr && e[0] != '\0') return e[0] != '0';
+    return true;
+}
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return;
+    if (q0.kv_mode != 1 || !kv_stage_enabled()) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
@@ -1983,8 +1988,32 @@ void Prefill::release() {
 }
 
 namespace {
-constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
-constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
+// Largest dequantized dense weight in FP16 elements: sized to the compiled geometry (q4_lite: 2048*8192 = 16M = 32 MiB;
+// flash_next: 2560*12288 = 30M = 60 MiB) instead of hardcoding 32M (64 MiB; 128 MiB with STRATA_DEQUANT_SIDE=1).
+constexpr int64_t GEMM_SCRATCH =
+    (int64_t) core::kCompiledGeometry.n_embd *
+    (core::kCompiledGeometry.ssm_conv_channels > core::kCompiledGeometry.n_head * 2 * core::kCompiledGeometry.head_dim
+         ? core::kCompiledGeometry.ssm_conv_channels
+         : core::kCompiledGeometry.n_head * 2 * core::kCompiledGeometry.head_dim);
+size_t gemm_ws_bytes() {
+    static const size_t ws = []() -> size_t {
+        if (const char* e = std::getenv("STRATA_GEMM_WS_MIB"); e != nullptr && e[0] != '\0') {
+            const long long mib = std::atoll(e);
+            if (mib >= 1 && mib <= 256) return (size_t) mib << 20;
+        }
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major <= 6)
+            return 8u << 20;   // Pascal / sm_61: 8 MiB cuBLAS workspace suffices (saves 24 MiB)
+        return 32u << 20;
+    }();
+    return ws;
+}
+int64_t sel_batch_for(int64_t max_blocks) {
+    // Cap sel_scores = [sel_batch, max_blocks] FP32 to <= 16 MiB (64 rows at 256K, 32 at 512K+, 256 at <=64K).
+    const int64_t b = (16ll << 20) / (std::max<int64_t>(max_blocks, 1) * 4ll);
+    return std::clamp<int64_t>(b, 32, 256);
+}
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
 // into the residual, and only then its MoE, so the three sets of scratch are never live at once: one region the size
@@ -2910,12 +2939,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     o.spill = m.borrow_spill;
     o.owned = &m.owned;
     {
+        const size_t ws_bytes = gemm_ws_bytes();
         uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-        void* ws = o.take<uint8_t>(GEMM_WS, ok);
+        void* ws = o.take<uint8_t>(ws_bytes, ok);
         // STRATA_DEQUANT_SIDE: the second dequant scratch (counted by bytes_needed_impl, retaken by relayout)
         uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
-        if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
+        if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, ws_bytes, err)) return false;
         { std::string side_err; if (!m.gemm.set_dequant_side(gs2, side_err)) std::fprintf(stderr, "prefill: STRATA_DEQUANT_SIDE=1 not taken (%s): the dense weights are dequantized in front of their GEMMs\n", side_err.c_str()); }
         // this stage's device decides, once, here (init runs on the stage's own device): its gr_* kernels write the
         // image its GEMMs read, and set_act_f16 writes that device's symbol
@@ -2989,6 +3019,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    m.sel_batch = sel_batch_for(m.max_blocks);
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -3160,10 +3191,11 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.owned = &m.owned;
+    const size_t ws_bytes = gemm_ws_bytes();
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-    void* ws = o.take<uint8_t>(GEMM_WS, ok);
+    void* ws = o.take<uint8_t>(ws_bytes, ok);
     uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;   // STRATA_DEQUANT_SIDE
-    if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
+    if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, ws_bytes);
     if (ok) { std::string side_err; if (!m.gemm.set_dequant_side(gs2, side_err)) std::fprintf(stderr, "prefill: STRATA_DEQUANT_SIDE=1 not taken (%s): the dense weights are dequantized in front of their GEMMs\n", side_err.c_str()); }
     if (!ok || !carve((size_t) chunk, &o)) {
         size_t fb = 0, tb = 0;
@@ -3979,7 +4011,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     o.count_only = true;
     if (owned_pages) o.granule = 2ull << 20;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-    o.take<uint8_t>(GEMM_WS, ok);
+    o.take<uint8_t>(gemm_ws_bytes(), ok);
     if (gemm_dequant_side()) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);   // STRATA_DEQUANT_SIDE: the second scratch
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     // `carve`'s order, buffer for buffer: emb, R, xn, grs, xn16, lo, lo16, gated, inj, mixed, mixed_bf, mixed_h,
@@ -4014,7 +4046,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, sel_batch_for(max_blocks), 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
@@ -4931,6 +4963,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
+            if (!m.stage.present()) return true;
 #ifdef STRATA_WITH_LOOP
             if (!kv_prefetch || p0 <= 0 || loop_on) return true;
 #else
@@ -5791,7 +5824,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
+                    const bool staged = st.kv_mode == 1 && m.stage.present();
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -6078,8 +6111,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                       : core::qsa_attn_pools(st);
+                    const strata::kernels::QsaAttnPools pools =
+                        st.kv_mode == 1 ? (m.stage.present() ? pools_of(m.stage, m.ident_table)
+                                                             : pools_of(st.host, m.ident_table))
+                                        : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -10357,7 +10392,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const bool staged = st.kv_mode == 1;
+                        const bool staged = st.kv_mode == 1 && m.stage.present();
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
@@ -10447,8 +10482,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }
-                        const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                           : core::qsa_attn_pools(st);
+                        const strata::kernels::QsaAttnPools pools =
+                            st.kv_mode == 1 ? (m.stage.present() ? pools_of(m.stage, m.ident_table)
+                                                                 : pools_of(st.host, m.ident_table))
+                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&

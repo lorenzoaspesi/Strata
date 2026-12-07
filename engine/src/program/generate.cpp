@@ -848,6 +848,7 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    bool idx_host = false;             ///< Keep QSA indexer pooled keys in pinned host RAM when KV streaming
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -4110,6 +4111,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--idx-host") o.idx_host = true;
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -8357,6 +8359,24 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
+        {
+            const char* ie = std::getenv("STRATA_IDX_HOST");
+            bool idx_h = false;
+            if (ie != nullptr && ie[0] != '\0') {
+                idx_h = ie[0] != '0';
+            } else if (o.idx_host) {
+                idx_h = true;
+            } else if (o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+                const uint64_t free_now = strata::core::device_free_bytes();
+                const uint64_t res_b = (uint64_t) std::max<int64_t>(o.vram_reserve_mib, 0) * (1024ull * 1024ull);
+                const uint64_t eff_free = free_now > res_b ? free_now - res_b : 0;
+                const uint64_t idx_b = (uint64_t) g.n_qsa_layers() *
+                    (uint64_t) (o.max_context / std::max<int64_t>(g.idx_block, 1) + 2) *
+                    (uint64_t) g.idx_key_dim * 4ull;
+                if (idx_b >= (128ull << 20) && eff_free < (2048ull << 20)) idx_h = true;
+            }
+            strata::core::qsa_set_idx_host(idx_h && o.kv_resident > 0);
+        }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
@@ -8367,9 +8387,10 @@ int main(int argc, char** argv) {
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
+                                 "%.2f GiB of pinned RAM%s\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                         strata::core::qsa_idx_host() ? " (idx_pooled in pinned RAM)" : "");
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
