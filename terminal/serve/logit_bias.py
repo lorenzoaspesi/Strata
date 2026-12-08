@@ -111,3 +111,51 @@ def validate_request(req, engine, vocab_size):
         if getattr(engine, "info", {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build")
     return normalized
+
+
+# CJK Unified Ideographs (+ Ext A & Compatibility), Hiragana/Katakana, Hangul, CJK punctuation, Fullwidth forms.
+# Note: U+FFFD (UTF-8 replacement char) is intentionally excluded so incomplete multi-byte BPE tokens are never banned.
+CJK_RE = re.compile(
+    r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
+)
+
+
+def build_cjk_ban(tok, pattern=CJK_RE) -> dict[int, float]:
+    """Precompute {token_id: -100.0} for all non-special vocabulary tokens containing CJK characters.
+
+    Also pre-warms the module's normalization and wire-serialization cache so per-request overhead is negligible.
+    """
+    tokens = getattr(tok, "tokens", None)
+    if not tokens:
+        return {}
+    types = getattr(tok, "token_types", None)
+    n_vocab = len(tokens)
+    ban: dict[int, float] = {}
+    for tid in range(n_vocab):
+        if types and tid < len(types) and types[tid] == 3:
+            continue
+        if pattern.search(tok.decode([tid])):
+            ban[tid] = -100.0
+    if ban and len(ban) < n_vocab:
+        # Pre-warm cache for both vocab-checked validation and GEN wire key
+        _entry(ban, n_vocab)
+        engine_key(ban)
+    return ban
+
+
+def merge_biases(base_bias: dict[int, float] | None, req_bias):
+    """Combine a standing server-level ban dict with an optional per-request logit_bias.
+
+    Returns `base_bias` verbatim when `req_bias` is absent so `_last` identity caching hits in O(1).
+    """
+    if not base_bias:
+        return req_bias
+    if not req_bias:
+        return base_bias
+    merged = dict(base_bias)
+    for tid, val in normalize(req_bias).items():
+        if val == 0.0:
+            merged.pop(tid, None)
+        else:
+            merged[tid] = val
+    return merged
