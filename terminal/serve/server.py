@@ -288,8 +288,10 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     default_model_name,
     desktop_vram_note,
     explicit_no_key,
+    hash_api_key,
     host_allowed,
     host_name,
+    is_key_hash,
     key_list,
     key_matches,
     matched_key,
@@ -3718,26 +3720,14 @@ class Vision:
 
     @staticmethod
     def load(source: str) -> bytes:
-        if source.startswith("data:"):
-            try:
-                return base64.b64decode(source.split(",", 1)[1])
-            except (IndexError, ValueError) as e:                # no comma, or not base64
-                raise ValueError(f"the image's data: URL could not be read ({e})") from None
-        if source.startswith(("http://", "https://")):
-            return Vision.download(source)
-        path = source[7:] if source.startswith("file://") else source
-        # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
-        # a drive, is a client's spelling of file:///C:/x.png)
-        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
-        if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
-            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
-                             "file://host/...) are not read")
-        if path and os.path.isfile(path):
-            try:
-                return Path(path).read_bytes()
-            except OSError as e:
-                raise ValueError(f"the image could not be read from {path} ({e})") from None
-        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+        """Fork security policy: only inline `data:` base64 image URLs are accepted.
+        Outbound HTTP(S) fetching (SSRF) and local filesystem reads (`file://` or paths) are unconditionally disabled."""
+        if not isinstance(source, str) or not source.startswith("data:"):
+            raise ValueError("only data: base64 image URLs are accepted (outbound HTTP and local file reads are disabled)")
+        try:
+            return base64.b64decode(source.split(",", 1)[1])
+        except (IndexError, ValueError) as e:                # no comma, or not base64
+            raise ValueError(f"the image's data: URL could not be read ({e})") from None
 
     @staticmethod
     def download(url: str) -> bytes:
@@ -10359,6 +10349,28 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    if cfg:
+        strata_home = os.environ.get("STRATA_HOME") or str(Path.home() / ".strata")
+        def _expand_strata_home(obj):
+            if isinstance(obj, str):
+                return obj.replace("${STRATA_HOME}", strata_home).replace("$STRATA_HOME", strata_home)
+            if isinstance(obj, list):
+                return [_expand_strata_home(x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _expand_strata_home(v) for k, v in obj.items()}
+            return obj
+        cfg = _expand_strata_home(cfg)
+        # Merge global defaults from $STRATA_HOME/config/settings.json (if present; profile fields win)
+        _settings_p = Path(strata_home) / "config" / "settings.json"
+        if _settings_p.is_file():
+            try:
+                _s = json.loads(_settings_p.read_text(encoding="utf-8-sig"))
+                if isinstance(_s, dict):
+                    for _k in ("host", "port", "api_key_hashes", "ban_cjk"):
+                        if _k not in cfg and _k in _s:
+                            cfg[_k] = _s[_k]
+            except (OSError, ValueError):
+                pass
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
@@ -10422,12 +10434,27 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 x.strip() == "--api-key=" for i, x in enumerate(supplied_args)):
         print("[strata] an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
         return 2
-    raw_key = a.api_key or cfg.get("api_key", "")
+    cfg_raw_key = cfg.get("api_key", "")
+    if cfg_raw_key and not explicit_no_key(cfg_raw_key):
+        # Fork security policy: plaintext api_key in config files is forbidden; only sha256 hashes are accepted.
+        bad_plain = [k for k in key_list(api_key_of(cfg_raw_key)) if not is_key_hash(k)]
+        if bad_plain:
+            print('[strata] plaintext "api_key" in config is forbidden in this fork; '
+                  'use "api_key_hashes": ["sha256:..."] (run "strata-ctl keygen") or $STRATA_API_KEY', file=sys.stderr)
+            return 2
+    cfg_hashes = cfg.get("api_key_hashes")
+    if cfg_hashes is not None:
+        if not isinstance(cfg_hashes, list) or not all(isinstance(h, str) and is_key_hash(h) for h in cfg_hashes):
+            print('[strata] config "api_key_hashes" must be a list of "sha256:<64 hex>" strings', file=sys.stderr)
+            return 2
+    raw_key = a.api_key or cfg_hashes or cfg_raw_key
     no_key_chosen = bool(getattr(a, "no_api_key", False)) or explicit_no_key(raw_key)
     if explicit_no_key(raw_key):
         raw_key = ""
     try:
         preflight_api_key = api_key_of(raw_key)
+        if preflight_api_key:
+            preflight_api_key = [hash_api_key(k) for k in key_list(preflight_api_key)]
     except ValueError as e:
         print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
         return 2
