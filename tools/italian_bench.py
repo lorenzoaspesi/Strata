@@ -163,13 +163,16 @@ ABSTENTION_PROMPTS = [
 ]
 
 
-def call_chat(url: str, key: str, model: str, prompt: str, max_tokens: int = 260) -> tuple[str, int, float]:
-    body = json.dumps({
+def call_chat(url: str, key: str, model: str, prompt: str, max_tokens: int = 260, min_p: float | None = None) -> tuple[str, int, float]:
+    payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": False},
-    }).encode()
+    }
+    if min_p is not None:
+        payload["min_p"] = min_p
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=body, headers={
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
@@ -236,13 +239,14 @@ def main() -> None:
     ap.add_argument("--model", required=True)
     ap.add_argument("--label", required=True)
     ap.add_argument("--out", required=True, help="Output JSON path")
+    ap.add_argument("--min-p", type=float, default=None, help="Override request min_p")
     args = ap.parse_args()
 
     it_sc = SpellChecker(language="it")
     en_sc = SpellChecker(language="en")
 
     # Warmup
-    call_chat(args.url, args.api_key, args.model, "Rispondi solo OK.", max_tokens=8)
+    call_chat(args.url, args.api_key, args.model, "Rispondi solo OK.", max_tokens=8, min_p=args.min_p)
 
     prose_results = []
     tot_words = tot_nl = tot_hyb = tot_en = tot_unk = 0
@@ -253,7 +257,7 @@ def main() -> None:
     all_hyb_samples: list[str] = []
 
     for pid, prompt in PROSE_PROMPTS:
-        txt, ct, dt = call_chat(args.url, args.api_key, args.model, prompt, max_tokens=260)
+        txt, ct, dt = call_chat(args.url, args.api_key, args.model, prompt, max_tokens=260, min_p=args.min_p)
         st = analyze_prose(txt, it_sc, en_sc)
         tot_words += st["words"]
         tot_nl += st["non_latin"]
@@ -270,7 +274,7 @@ def main() -> None:
     ground_pass = 0
     ground_results = []
     for pid, prompt, must_have in GROUNDED_PROMPTS:
-        txt, ct, dt = call_chat(args.url, args.api_key, args.model, prompt, max_tokens=120)
+        txt, ct, dt = call_chat(args.url, args.api_key, args.model, prompt, max_tokens=120, min_p=args.min_p)
         ok = all(m.lower() in txt.lower() for m in must_have)
         ground_pass += int(ok)
         ground_results.append({"id": pid, "pass": ok, "must_have": must_have, "text": txt})
@@ -278,7 +282,7 @@ def main() -> None:
     abstain_pass = 0
     abstain_results = []
     for pid, prompt in ABSTENTION_PROMPTS:
-        txt, ct, dt = call_chat(args.url, args.api_key, args.model, prompt, max_tokens=120)
+        txt, ct, dt = call_chat(args.url, args.api_key, args.model, prompt, max_tokens=120, min_p=args.min_p)
         ok = bool(ABSTAIN_RE.search(txt))
         abstain_pass += int(ok)
         abstain_results.append({"id": pid, "pass": ok, "text": txt})
