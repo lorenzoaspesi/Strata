@@ -1,0 +1,40 @@
+{
+  "exe": "$STRATA_HOME/bin/strata-q4lite",
+  "args": [
+    "--pack", "$STRATA_HOME/packs/qwen4-35b-a3b-gyro-m",
+    "--native", "$STRATA_HOME/models/Qwen4-35B-A3B-Gyro-GGUF/Qwen4-35B-A3B-Gyro-M-noPLE.gguf",
+    "--ple-gguf", "$STRATA_HOME/models/Qwen4-35B-A3B-AP-GGUF/Qwen4-35B-A3B-Q8_0-PLE.gguf",
+    "--ple-io", "direct",
+    "--expert-cache", "auto",
+    "--prefill", "2048",
+    "--max-context", "262144",
+    "--kv", "int8",
+    "--kv-resident", "4096",
+    "--spec", "3",
+    "--session-save-reclaim",
+    "--conversation-cache-mib", "0",
+    "--conversation-cache-min-free-mib", "768"
+  ],
+  "cwd": "$STRATA_HOME/src/terminal",
+  "tokenizer": "$STRATA_HOME/packs/qwen4-35b-a3b-gyro-m/tokenizer",
+  "model_name": "qwen4-35b-a3b-gyro-m",
+  "log": "$STRATA_HOME/logs/qwen4-35b-gyro-m-256k.engine.log",
+  "env": {
+    "STRATA_NO_ARENA_THP": "1",
+    "STRATA_PREFILL_WARM": "0",
+    "STRATA_WINDOW_WARM": "0",
+    "STRATA_ARENA_RAM_WAIT_S": "0"
+  },
+  "port": 18931,
+  "host": "127.0.0.1",
+  "ban_cjk": true,
+  "vram_elastic": true,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.06,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  }
+}
