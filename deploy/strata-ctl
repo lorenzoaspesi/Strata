@@ -644,6 +644,19 @@ def _wizard_add_profile(cfg: dict, gpus: list[tuple[int, str, int]], spill_gib: 
         eng_args += ["--layer-split", "auto"]
         if pipe_win > 0:
             eng_args += ["--pipeline-windows", str(pipe_win)]
+    # Attach --expert-profile (required for --layer-split, helpful for single GPU too)
+    ep_path: Path | None = None
+    if pack_path:
+        for cand in (pack_path / "expert-profile-real.bin", pack_path / "expert-profile.bin"):
+            if cand.is_file():
+                ep_path = cand
+                break
+    if ep_path is None:
+        fallback_ep = STRATA_HOME / "src/terminal/data/expert-profile.bin"
+        if fallback_ep.is_file():
+            ep_path = fallback_ep
+    if ep_path is not None:
+        eng_args += ["--expert-profile", _rel_strata(ep_path)]
     eng_args += [
         "--expert-cache", "auto",
         "--prefill", "2048",
