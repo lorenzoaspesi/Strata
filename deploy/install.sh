@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Linux-only, compile-only, zero-sudo installer for the Strata fork.
-# Installs everything into $STRATA_HOME (default: ~/.strata), plus:
-#   - ~/.config/systemd/user/strata@.service
-#   - ~/.local/bin/strata-ctl
+# Everything lives inside $STRATA_HOME (default: ~/.strata), with one unified ~/.strata/config.json.
+# Only ~/.config/systemd/user/strata.service and ~/.local/bin/strata-ctl live outside $STRATA_HOME.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,7 +56,6 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ -n "$DOCKER_IMAGE" ]]; then
         command -v docker >/dev/null 2>&1 || missing+=(docker)
     else
-        command -v cmake >/dev/null 2>&1 || missing+=(cmake)
         command -v g++ >/dev/null 2>&1 || command -v c++ >/dev/null 2>&1 || missing+=(g++)
         command -v nvcc >/dev/null 2>&1 || missing+=(nvidia-cuda-toolkit)
     fi
@@ -69,8 +67,8 @@ if [[ ${#missing[@]} -gt 0 ]]; then
 fi
 
 # ---- 2. Create self-contained ~/.strata directory tree ----
-mkdir -p "$STRATA_HOME"/{bin,build,config,models,packs,mtp,cache,logs}
-chmod 700 "$STRATA_HOME" "$STRATA_HOME/config"
+mkdir -p "$STRATA_HOME"/{bin,build,models,packs,mtp,cache,logs}
+chmod 700 "$STRATA_HOME"
 
 if [[ ! -e "$STRATA_HOME/src" ]]; then
     ln -s "$REPO_DIR" "$STRATA_HOME/src"
@@ -86,6 +84,26 @@ echo "[strata-install] Installing Python dependencies ..."
 "$STRATA_HOME/venv/bin/pip" install --quiet -r "$REPO_DIR/terminal/requirements.txt"
 
 # ---- 4. Auto-detect GPU compute capability & compile native binaries ----
+resolve_cmake() {
+    local candidate=""
+    for c in "$STRATA_HOME/venv/bin/cmake" "$(command -v cmake 2>/dev/null || true)"; do
+        if [[ -n "$c" && -x "$c" ]]; then
+            local ver
+            ver="$("$c" --version 2>/dev/null | head -n1 | awk '{print $3}')"
+            if python3 -c "import sys; v=tuple(int(x) for x in '$ver'.split('.')[:2]); sys.exit(0 if v >= (3, 28) else 1)" 2>/dev/null; then
+                candidate="$c"
+                break
+            fi
+        fi
+    done
+    if [[ -z "$candidate" ]]; then
+        echo "[strata-install] System cmake < 3.28 (or missing); installing cmake>=3.28 into $STRATA_HOME/venv ..." >&2
+        "$STRATA_HOME/venv/bin/pip" install --quiet "cmake>=3.28"
+        candidate="$STRATA_HOME/venv/bin/cmake"
+    fi
+    echo "$candidate"
+}
+
 detect_cuda_arch() {
     if [[ -n "$CUDA_ARCH" ]]; then
         echo "$CUDA_ARCH"
@@ -95,7 +113,6 @@ detect_cuda_arch() {
         local caps
         caps="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' .' | sort -u | paste -sd';' - || true)"
         if [[ -n "$caps" ]]; then
-            # For Pascal (61), emit both real & virtual PTX
             if [[ "$caps" == "61" ]]; then
                 echo "61-real;61-virtual"
             else
@@ -136,6 +153,7 @@ run_cmake_build() {
                 set -euo pipefail
                 cmake -S /src/engine -B /build/$bdir -G Ninja \
                     -DCMAKE_BUILD_TYPE=Release \
+                    -DSTRATA_ENABLE_CUDA=ON \
                     -DSTRATA_EXPERIMENTAL_SM60=$sm60_flag \
                     -DSTRATA_NATIVE_EXPERTS=ON \
                     -DSTRATA_PORTABLE=ON \
@@ -145,15 +163,19 @@ run_cmake_build() {
                 cmake --build /build/$bdir --target $target -j\$(nproc)
             "
     else
-        cmake -S "$REPO_DIR/engine" -B "$STRATA_HOME/build/$bdir" "${gen_flags[@]}" \
+        local cmake_bin
+        cmake_bin="$(resolve_cmake)"
+        "$cmake_bin" -S "$REPO_DIR/engine" -B "$STRATA_HOME/build/$bdir" "${gen_flags[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_ENABLE_CUDA=ON \
+            -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" \
             -DSTRATA_EXPERIMENTAL_SM60="$sm60_flag" \
             -DSTRATA_NATIVE_EXPERTS=ON \
             -DSTRATA_PORTABLE=ON \
             -DSTRATA_Q6K_EXPERTS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="$arch" \
             "${geom_flag[@]}"
-        cmake --build "$STRATA_HOME/build/$bdir" --target "$target" -j"$(nproc)"
+        "$cmake_bin" --build "$STRATA_HOME/build/$bdir" --target "$target" -j"$(nproc)"
     fi
     if [[ -f "$STRATA_HOME/build/$bdir/$target" ]]; then
         install -m 755 "$STRATA_HOME/build/$bdir/$target" "$STRATA_HOME/bin/$out_name"
@@ -170,18 +192,18 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     IFS=',' read -ra TLIST <<< "$TARGETS"
     for t in "${TLIST[@]}"; do
         case "$t" in
-            strata)        run_cmake_build "default" ""        "strata"         "strata"         "$ARCH" ;;
-            strata-q4lite) run_cmake_build "q4lite"  "q4_lite" "strata"         "strata-q4lite"  "$ARCH" ;;
-            strata-inkling)run_cmake_build "default" ""        "strata-inkling" "strata-inkling" "$ARCH" ;;
+            strata)         run_cmake_build "default" ""        "strata"         "strata"         "$ARCH" ;;
+            strata-q4lite)  run_cmake_build "q4lite"  "q4_lite" "strata"         "strata-q4lite"  "$ARCH" ;;
+            strata-inkling) run_cmake_build "default" ""        "strata-inkling" "strata-inkling" "$ARCH" ;;
             *) echo "[strata-install] WARNING: unknown target '$t' (skipped)" >&2 ;;
         esac
     done
 fi
 
-# ---- 5. Install systemd --user template unit & strata-ctl ----
+# ---- 5. Install single systemd --user service & strata-ctl ----
 mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/bin"
-sed "s|%STRATA_HOME%|$STRATA_HOME|g" "$SCRIPT_DIR/strata@.service" \
-    > "$HOME/.config/systemd/user/strata@.service"
+sed "s|%STRATA_HOME%|$STRATA_HOME|g" "$SCRIPT_DIR/strata.service" \
+    > "$HOME/.config/systemd/user/strata.service"
 chmod 755 "$SCRIPT_DIR/strata-ctl"
 ln -sf "$SCRIPT_DIR/strata-ctl" "$HOME/.local/bin/strata-ctl"
 
@@ -189,23 +211,43 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload 2>/dev/null || true
 fi
 
-# Initialize empty settings.json if absent
-if [[ ! -f "$STRATA_HOME/config/settings.json" ]]; then
-    cat > "$STRATA_HOME/config/settings.json" <<'EOF'
+# Initialize unified ~/.strata/config.json if absent
+if [[ ! -f "$STRATA_HOME/config.json" ]]; then
+    cat > "$STRATA_HOME/config.json" <<'EOF'
 {
-  "host": "127.0.0.1",
-  "port": 18931,
-  "ban_cjk": false,
-  "api_key_hashes": []
+  "default_profile": "",
+  "defaults": {
+    "host": "127.0.0.1",
+    "port": 18931,
+    "api_key_hashes": [],
+    "ban_non_latin": true,
+    "vram_elastic": true,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.08,
+      "presence_penalty": 0.0,
+      "repetition_penalty": 1.0
+    },
+    "env": {
+      "STRATA_NO_ARENA_THP": "1",
+      "STRATA_PREFILL_WARM": "0",
+      "STRATA_WINDOW_WARM": "0",
+      "STRATA_ARENA_RAM_WAIT_S": "0"
+    }
+  },
+  "profiles": {}
 }
 EOF
-    chmod 600 "$STRATA_HOME/config/settings.json"
+    chmod 600 "$STRATA_HOME/config.json"
 fi
 
 echo ""
 echo "[strata-install] Done! Everything lives in $STRATA_HOME"
+echo "  Single config file: $STRATA_HOME/config.json"
 echo "  Next steps:"
-echo "    1. Generate an API key:    strata-ctl keygen"
-echo "    2. Import models:          strata-ctl import-models /path/to/models"
-echo "    3. Import/create profile:  strata-ctl import-config $SCRIPT_DIR/templates/qwen4-35b-gyro-m-256k.json"
-echo "    4. Start service:          strata-ctl start qwen4-35b-gyro-m-256k"
+echo "    1. Run interactive setup:  strata-ctl setup"
+echo "    2. Add more models later:  strata-ctl add-profile"
+echo "    3. Switch models anytime:  strata-ctl use <profile>  (or via the WebUI dropdown)"
+echo "    4. Check logs/status:      strata-ctl status && strata-ctl logs -f"

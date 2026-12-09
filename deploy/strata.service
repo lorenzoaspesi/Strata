@@ -1,5 +1,5 @@
 [Unit]
-Description=Strata LLM Inference Server (%i)
+Description=Strata LLM Inference Server
 After=network-online.target
 
 [Service]
@@ -10,7 +10,7 @@ Environment=STRATA_NO_ACQUIRE=1
 Environment=STRATA_NO_HANDOVER=1
 Environment=STRATA_UPDATE_CHECK=0
 Environment=PYTHONUNBUFFERED=1
-ExecStart=%STRATA_HOME%/venv/bin/python -m serve.server --engine strata --config %STRATA_HOME%/config/%i.json --offline
+ExecStart=%STRATA_HOME%/venv/bin/python -m serve.server --engine strata --config %STRATA_HOME%/config.json --offline
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

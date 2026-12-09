@@ -4690,8 +4690,10 @@ class Service:
         self._ban_cjk_warned = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
+        self.active_profile: str | None = None          # Unified config.json: active profile key inside "profiles"
         self.config_lock = threading.Lock()
         self.switch_target = None                       # Path to switch to via execv when POST /switch-model succeeds
+        self.switch_profile: str | None = None          # Unified config.json: profile name to switch to via execv
         self._switch_ev = threading.Event()
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
         # matters); empty = no CORS headers at all, as before
@@ -8434,8 +8436,8 @@ def make_handler(svc: Service):
                 return
             if path == "/api/profiles":
                 if self._authorized():
-                    cur = Path(svc.config_path).stem if svc.config_path else None
-                    self._json(200, {"active": cur, "profiles": list_launch_profiles(svc.config_path)})
+                    cur = svc.active_profile or (Path(svc.config_path).stem if svc.config_path else None)
+                    self._json(200, {"active": cur, "profiles": list_launch_profiles(svc.config_path, svc.active_profile)})
                 return
             if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                 if self._authorized():
@@ -8606,6 +8608,31 @@ def make_handler(svc: Service):
                     self._json(400, {"error": {"type": "invalid_request_error", "message": "profile name is required"}})
                     return
                 profile_name = req["profile"].strip()
+                if svc.active_profile is not None:
+                    # Unified single-file config.json mode: switch profile and persist as default_profile
+                    avail = {p["name"] for p in list_launch_profiles(svc.config_path, svc.active_profile)}
+                    if profile_name not in avail:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": f"unknown profile: {profile_name}"}})
+                        return
+                    if profile_name == svc.active_profile:
+                        self._json(200, {"status": "unchanged", "profile": profile_name})
+                        return
+                    try:
+                        r = svc.unload()
+                    except EngineStuck as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    if r == "busy":
+                        self._json(409, {"status": "busy", "error": {"type": "server_error", "message": "model is busy"}})
+                        return
+                    try:
+                        persist_default_profile(svc.config_path, profile_name)
+                    except OSError as e:
+                        print(f"[strata] warning: could not persist default_profile: {e}", flush=True)
+                    svc.switch_profile = profile_name
+                    svc._switch_ev.set()
+                    self._json(200, {"status": "switching", "profile": profile_name})
+                    return
                 target = resolve_launch_profile(svc.config_path, profile_name)
                 if target is None:
                     self._json(404, {"error": {"type": "invalid_request_error", "message": f"unknown profile: {profile_name}"}})
@@ -10128,11 +10155,97 @@ def thinking_level_line(config_effort: str | None, inkling: bool, source: str | 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def list_launch_profiles(config_path: str | Path | None) -> list[dict]:
-    """List sibling launch JSON configs in the active config's directory (skipping *.tune.json)."""
+def resolve_unified_config(raw_cfg: dict, profile_arg: str | None = None) -> tuple[dict, str | None]:
+    """If `raw_cfg` is a unified multi-profile config (`{"defaults": ..., "profiles": {...}}`),
+    merge `defaults` + `profiles[selected]` (deep-merging `sampling` and `env`) and return `(merged, selected)`.
+    Otherwise return `(raw_cfg, None)` unchanged for single-profile configs."""
+    profiles = raw_cfg.get("profiles")
+    if not isinstance(profiles, dict):
+        return raw_cfg, None
+    if not profiles:
+        raise SystemExit('[strata] unified config has an empty "profiles" map')
+    chosen = profile_arg or raw_cfg.get("default_profile") or next(iter(profiles))
+    if not isinstance(chosen, str) or chosen not in profiles:
+        avail = ", ".join(sorted(profiles))
+        raise SystemExit(f"[strata] unknown profile {chosen!r} in config (available: {avail})")
+    prof = profiles[chosen]
+    if not isinstance(prof, dict):
+        raise SystemExit(f"[strata] profile {chosen!r} must be a JSON object")
+    defaults = raw_cfg.get("defaults")
+    if not isinstance(defaults, dict):
+        defaults = {}
+    merged = dict(defaults)
+    for k, v in prof.items():
+        if k in ("sampling", "env") and isinstance(merged.get(k), dict) and isinstance(v, dict):
+            merged[k] = {**merged[k], **v}
+        else:
+            merged[k] = v
+    return merged, chosen
+
+
+def persist_default_profile(config_path: str | Path | None, profile_name: str) -> None:
+    """Atomically update `default_profile` inside a unified config.json (preserving 0600 permissions)."""
+    if not config_path:
+        return
+    p = Path(config_path)
+    data = json.loads(p.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+        return
+    data["default_profile"] = profile_name
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(p)
+
+
+def argv_with_profile(argv: list[str], new_profile: str) -> list[str]:
+    """Return argv with --profile updated to new_profile (or appended if absent)."""
+    out: list[str] = []
+    i = 0
+    replaced = False
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--profile" and i + 1 < len(argv):
+            out += ["--profile", new_profile]
+            replaced = True
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            out.append(f"--profile={new_profile}")
+            replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out += ["--profile", new_profile]
+    return out
+
+
+def list_launch_profiles(config_path: str | Path | None, active_profile: str | None = None) -> list[dict]:
+    """List profiles from a unified config.json (`profiles` map), or sibling launch JSONs in legacy mode."""
     if not config_path:
         return []
     cur = Path(config_path)
+    if cur.is_file():
+        try:
+            raw = json.loads(cur.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict) and isinstance(raw.get("profiles"), dict):
+                out: list[dict] = []
+                for name, pdata in sorted(raw["profiles"].items()):
+                    if not isinstance(pdata, dict):
+                        continue
+                    out.append({
+                        "name": name,
+                        "model": str(pdata.get("model_name") or name),
+                        "active": name == active_profile,
+                    })
+                return out
+        except (OSError, ValueError):
+            pass
     parent = cur.parent
     if not parent.is_dir():
         return []
@@ -10229,6 +10342,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
+    ap.add_argument("--profile", default=None, help="profile name inside a unified config.json (defaults to default_profile)")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
@@ -10355,7 +10469,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    active_profile = None
     if cfg:
+        cfg, active_profile = resolve_unified_config(cfg, a.profile)
         strata_home = os.environ.get("STRATA_HOME") or str(Path.home() / ".strata")
         def _expand_strata_home(obj):
             if isinstance(obj, str):
@@ -10366,17 +10482,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 return {k: _expand_strata_home(v) for k, v in obj.items()}
             return obj
         cfg = _expand_strata_home(cfg)
-        # Merge global defaults from $STRATA_HOME/config/settings.json (if present; profile fields win)
-        _settings_p = Path(strata_home) / "config" / "settings.json"
-        if _settings_p.is_file():
-            try:
-                _s = json.loads(_settings_p.read_text(encoding="utf-8-sig"))
-                if isinstance(_s, dict):
-                    for _k in ("host", "port", "api_key_hashes", "ban_cjk", "ban_non_latin"):
-                        if _k not in cfg and _k in _s:
-                            cfg[_k] = _s[_k]
-            except (OSError, ValueError):
-                pass
+        if active_profile:
+            print(f"[strata] unified config: profile {active_profile!r} (from {a.config})", flush=True)
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
@@ -10917,7 +11024,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                      else None)
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
-        svc.config_path = a.config                      # #564: the web page's Settings view
+        svc.config_path = a.config
+    svc.active_profile = active_profile                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4)   # #4933: one unknown key no longer clears the rest
@@ -11033,7 +11141,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             finished.set()
         if interrupted:
             print("[strata] stopped", flush=True)
-    if svc.switch_target is not None and not interrupted:
+    if (svc.switch_target is not None or svc.switch_profile is not None) and not interrupted:
         if attestation_key is not None:
             os.environ["STRATA_OWNER_ATTEST_KEY"] = attestation_key
         if a.owner_fd is not None:
@@ -11041,8 +11149,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 os.set_inheritable(a.owner_fd, True)
             except OSError:
                 pass
-        new_argv = argv_with_config(sys.argv[1:], str(svc.switch_target))
-        print(f"[strata] switching model -> {svc.switch_target.stem} ...", flush=True)
+        if svc.switch_profile is not None:
+            new_argv = argv_with_profile(sys.argv[1:], svc.switch_profile)
+            print(f"[strata] switching profile -> {svc.switch_profile} (saved as default_profile) ...", flush=True)
+        else:
+            new_argv = argv_with_config(sys.argv[1:], str(svc.switch_target))
+            print(f"[strata] switching model -> {svc.switch_target.stem} ...", flush=True)
         os.execv(sys.executable, [sys.executable, "-m", "serve.server", *new_argv])
     exit_code = (8 if not drained else
                  interrupt_exit_code if interrupted and termination == "sigint" else 0)
