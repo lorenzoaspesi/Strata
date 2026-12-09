@@ -2,6 +2,7 @@
 so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import math
@@ -253,36 +254,50 @@ def api_key_of(value):
     return key.strip()
 
 
+_SHA256_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+
+def is_key_hash(value: str) -> bool:
+    """True when `value` is a `sha256:<64 hex>` API key digest."""
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value.strip()))
+
+
+def hash_api_key(token: str) -> str:
+    """Return `sha256:<lowercase hex>` for a raw API key (idempotent if already hashed)."""
+    s = str(token).strip()
+    if is_key_hash(s):
+        return "sha256:" + s[7:].lower()
+    return "sha256:" + hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def _key_matches_one(raw: bytes, raw_sha: bytes, k: str) -> bool:
+    if is_key_hash(k):
+        return hmac.compare_digest(raw_sha, k[7:].lower().encode("ascii"))
+    ok = hmac.compare_digest(raw, k.encode())
+    try:
+        ok |= hmac.compare_digest(raw, k.encode("latin-1"))
+    except UnicodeEncodeError:
+        pass
+    return ok
+
+
 def key_matches(given: str, key) -> bool:
-    """given: a header's value as http.server read it, each byte one character.  A key with characters outside ASCII
-    arrives as UTF-8 from most clients and as Latin-1 from some; the right key passes in both forms (#725: the
-    bytes were re-encoded before, so a UTF-8 key never matched).  Constant-time (#213).  #1344: `key` may name several
-    keys (see key_list); the given one must match any, and every key is compared whatever the outcome."""
+    """Constant-time API key comparison supporting `sha256:<hex>` digests (enforced in this fork)."""
     raw = given.encode("latin-1", "replace")
+    raw_sha = hashlib.sha256(raw).hexdigest().encode("ascii")
     ok = False
     for k in key_list(key):
-        ok |= hmac.compare_digest(raw, k.encode())
-        try:
-            ok |= hmac.compare_digest(raw, k.encode("latin-1"))
-        except UnicodeEncodeError:
-            pass
+        ok |= _key_matches_one(raw, raw_sha, k)
     return ok
 
 
 def matched_key(given: str, key):
-    """The configured key a request's header presents, or None.  The same comparison as key_matches (both header
-    byte-forms, #725; every key compared whatever the outcome, #213), but it answers WHICH key passed: #5004's
-    per-key limits ("api_keys") need the key's identity, not only its right to be here.  A hit on several keys
-    (the same key written twice) keeps the first - a policy is looked up by the key string either way."""
+    """The configured key/hash entry a request's header presents, or None (constant-time)."""
     raw = given.encode("latin-1", "replace")
+    raw_sha = hashlib.sha256(raw).hexdigest().encode("ascii")
     hit = None
     for k in key_list(key):
-        ok = hmac.compare_digest(raw, k.encode())
-        try:
-            ok |= hmac.compare_digest(raw, k.encode("latin-1"))
-        except UnicodeEncodeError:
-            pass
-        if ok and hit is None:
+        if _key_matches_one(raw, raw_sha, k) and hit is None:
             hit = k
     return hit
 
