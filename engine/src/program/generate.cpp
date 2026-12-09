@@ -9131,22 +9131,14 @@ int main(int argc, char** argv) {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
         if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
-        const auto& head_ref = (!stages.empty() && last_st != nullptr && last_st->head.loaded()) ? last_st->head : native_head;
-        const bool indexed_ok = (!multi_gpu || !stages.empty()) && !head_ref.is_split() &&
-                                strata::core::Dflash2Drafter::head_indexed_for(head_ref.type());
-        int64_t bytes = 0;
+        int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
         if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) {
-                const int64_t nv = (int64_t) (size / 4);
-                bytes = (int64_t) 7 * nv * (int64_t) sizeof(float) + (int64_t) size;
-                if (!indexed_ok) bytes += nv * (int64_t) head_ref.row_bytes();
-                return bytes;
-            }
+            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
         }
-        return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);
+        return bytes;
     };
     float* d_logits = nullptr;
     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
