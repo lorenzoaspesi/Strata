@@ -61,3 +61,17 @@ All 10,240 `TQ2_T` Hadamard-128 experts fit in VRAM (`5,632` on CUDA0 = `4.38 Gi
 1. **`--pipeline-windows 1` pays off when experts are VRAM-resident (`Gyro-M`: +5.5% to +12.1% decode), and is neutral when spilling to CPU (`UD-Q8_K_XL`):** CPU miss contention serializes overlap and `ver_b` costs ~60–160 MiB/GPU of expert cache slots.
 2. **`STRATA_SELECT_SIMT=1|2` gives a free +1.3% to +3.4% 30K prefill speedup on Qwen4 (`q4_lite`, `--prefill 4096`) on Pascal `sm_61`** with zero VRAM overhead and exact needle recall; neutral/slightly slower on Flash-Next (`--prefill 1280`).
 3. **128K vs 1M context on `Qwen4-35B-A3B-Gyro-M` (`--ple-io direct`):** dropping host KV context from 1M to 128K cuts engine RSS nearly in half — **`22.13 GiB` → `12.16 GiB`** (`13.58 GiB` total stack, `47 GiB` free on 62 GiB host) while keeping 100% of all 10,240 experts resident in VRAM.
+
+---
+
+## 4. Qwen4 MTP Head A/B: Dec-4 (`qwen4-35b-a3b-q4_0`) vs Dec-7 `1207` (`qwen4-35b-a3b-1207`)
+
+Tested on live `launch-qwen4-35b-gyro-m` (128K ctx, `--pipeline-windows 1`, `STRATA_SELECT_SIMT=1`, `--spec 3`, `--mtp-q4 all`, `--mtp-hnorm pooled`, `draft_vocab_en_it.bin`, greedy `temperature=0`, 256 tokens each). Built from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` `mtp-patch-20261207.bin` (`--experts q4_0`, 499 MB).
+
+| Workload (256t) | Dec-4 Wall / Engine (Accept) | Dec-7 `1207` Wall / Engine (Accept) | Gain |
+|---|---|---|---:|
+| **Code (Python)** | 47.3 / 51.0 tok/s (`152/206` = 73.8%) | **52.4 / 56.8 tok/s** (`159/192` = **82.8%**) | **+10.9%** wall / **+11.4%** engine |
+| **English tech** | 42.5 / 45.3 tok/s (`136/238` = 57.1%) | **45.3 / 48.5 tok/s** (`143/224` = **63.8%**) | **+6.5%** wall / **+7.1%** engine |
+| **Italian tech** | 42.6 / 45.7 tok/s (`135/241` = 56.0%) | **43.6 / 46.9 tok/s** (`137/236` = **58.1%**) | **+2.3%** wall / **+2.6%** engine |
+
+**Applied:** All Debian Qwen4 profiles (`qwen4-35b-gyro-m`, `qwen4-35b-1m`, `qwen4-35b-256k`) upgraded to `~/Strata-data/mtp/qwen4-35b-a3b-1207`.
