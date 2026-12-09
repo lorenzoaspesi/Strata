@@ -10396,6 +10396,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
+    ap.add_argument("--bg-load", action="store_true", help="bind HTTP/WebUI immediately and load the engine in the background (keeps WebUI alive on load errors)")
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
@@ -10722,12 +10723,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
+        bg_load = bool(getattr(a, "bg_load", False) or os.environ.get("STRATA_BG_LOAD", "").strip().lower() in ("1", "true", "yes")) and not lazy and not groups and not split
         if groups:
             engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
         elif split:
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy or bg_load, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -11045,6 +11047,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
+    if a.engine == "strata" and locals().get("bg_load"):
+        def _bg_start_engine() -> None:
+            print(f"[strata] WebUI bound on {a.host}:{bound_port}; loading engine in background ...", flush=True)
+            try:
+                engine.restart(tries=1)
+                warn_tight_ram(engine.info.get("arena_mib"))
+                print(f"[strata] background engine load READY (profile={active_profile!r})", flush=True)
+            except (EngineDied, RuntimeError, OSError) as exc:
+                svc.last_start_error = str(exc)
+                print(f"[strata] engine failed to start (WebUI kept alive for debugging/switching): {exc}", file=sys.stderr, flush=True)
+        threading.Thread(target=_bg_start_engine, name="strata-bg-load", daemon=True).start()
     svc.start_idle_unload()
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
