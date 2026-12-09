@@ -4684,8 +4684,9 @@ class Service:
         # automatically route non-thinking requests (enable_thinking=false) to stock single-pass (loop_passes=1)
         # unless the request explicitly sets loop_passes.
         self.loop_direct_t1 = False
-        # Opt-in (--ban-cjk / "ban_cjk": true / STRATA_BAN_CJK=1): precomputed {tid: -100.0} mask for CJK tokens
+        # Opt-in (--ban-cjk / --ban-non-latin): precomputed {tid: -100.0} script mask
         self.ban_cjk_bias: dict[int, float] | None = None
+        self.ban_script_mode: str | None = None
         self._ban_cjk_warned = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
@@ -8880,7 +8881,8 @@ def make_handler(svc: Service):
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded(),
-                     "ban_cjk": bool(svc.ban_cjk_bias)}
+                     "ban_cjk": bool(svc.ban_cjk_bias),
+                     "ban_non_latin": svc.ban_script_mode == "non_latin"}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
@@ -10319,6 +10321,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--ban-cjk", action="store_true",
                     help="mask CJK/Hiragana/Katakana/Hangul/fullwidth vocabulary tokens to -inf at decode time "
                          "(also \"ban_cjk\": true in the config or $STRATA_BAN_CJK=1)")
+    ap.add_argument("--ban-non-latin", action="store_true",
+                    help="mask all non-Latin script tokens (CJK, Cyrillic, Arabic, Hebrew, Indic, Thai, etc.) to -inf "
+                         "while preserving Latin accents, Greek math symbols, and emoji "
+                         "(also \"ban_non_latin\": true in the config or $STRATA_BAN_NON_LATIN=1)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -10366,7 +10372,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             try:
                 _s = json.loads(_settings_p.read_text(encoding="utf-8-sig"))
                 if isinstance(_s, dict):
-                    for _k in ("host", "port", "api_key_hashes", "ban_cjk"):
+                    for _k in ("host", "port", "api_key_hashes", "ban_cjk", "ban_non_latin"):
                         if _k not in cfg and _k in _s:
                             cfg[_k] = _s[_k]
             except (OSError, ValueError):
@@ -10848,10 +10854,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     cfg_ban_cjk = cfg.get("ban_cjk")
     if cfg_ban_cjk is not None and not isinstance(cfg_ban_cjk, bool):
         raise SystemExit(f'[strata] config "ban_cjk" must be true or false, not {cfg_ban_cjk!r}')
+    cfg_ban_nl = cfg.get("ban_non_latin")
+    if cfg_ban_nl is not None and not isinstance(cfg_ban_nl, bool):
+        raise SystemExit(f'[strata] config "ban_non_latin" must be true or false, not {cfg_ban_nl!r}')
     env_ban_cjk = os.environ.get("STRATA_BAN_CJK", "").strip().lower() in ("1", "true", "yes", "on")
-    if a.ban_cjk or cfg_ban_cjk is True or env_ban_cjk:
+    env_ban_nl = os.environ.get("STRATA_BAN_NON_LATIN", "").strip().lower() in ("1", "true", "yes", "on")
+    if a.ban_non_latin or cfg_ban_nl is True or env_ban_nl:
+        t_cjk = time.monotonic()
+        svc.ban_cjk_bias = bias_api.build_non_latin_ban(tok)
+        svc.ban_script_mode = "non_latin"
+        print(f"[strata] ban_non_latin: masking {len(svc.ban_cjk_bias)} non-Latin tokens to -inf "
+              f"(vocab {len(getattr(tok, 'tokens', ()))}, {time.monotonic() - t_cjk:.2f}s)", flush=True)
+    elif a.ban_cjk or cfg_ban_cjk is True or env_ban_cjk:
         t_cjk = time.monotonic()
         svc.ban_cjk_bias = bias_api.build_cjk_ban(tok)
+        svc.ban_script_mode = "cjk"
         print(f"[strata] ban_cjk: masking {len(svc.ban_cjk_bias)} CJK tokens to -inf "
               f"(vocab {len(getattr(tok, 'tokens', ()))}, {time.monotonic() - t_cjk:.2f}s)", flush=True)
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request

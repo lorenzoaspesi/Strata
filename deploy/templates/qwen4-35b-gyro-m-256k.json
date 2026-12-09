@@ -27,13 +27,13 @@
   },
   "port": 18931,
   "host": "127.0.0.1",
-  "ban_cjk": true,
+  "ban_non_latin": true,
   "vram_elastic": true,
   "sampling": {
     "temperature": 1.0,
     "top_p": 0.95,
     "top_k": 20,
-    "min_p": 0.06,
+    "min_p": 0.08,
     "presence_penalty": 0.0,
     "repetition_penalty": 1.0
   }

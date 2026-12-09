@@ -119,9 +119,17 @@ CJK_RE = re.compile(
     r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
 )
 
+# Broader non-Latin script mask: CJK/Kana/Hangul + Cyrillic, Armenian, Hebrew, Arabic, Indic, Thai/Lao/Tibetan/Myanmar/Khmer,
+# Georgian, Ethiopic, Fullwidth forms. Preserves ASCII, Latin Extended (all European accents), Greek math symbols (U+0370-03FF),
+# punctuation, currency, math operators, arrows, emojis, and U+FFFD (raw UTF-8 byte tokens 0..255).
+NON_LATIN_RE = re.compile(
+    r"[\u0400-\u05ff\u0600-\u07bf\u0900-\u137f\u1780-\u17ff"
+    r"\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff\ufb50-\ufdff\ufe70-\ufeff\uff00-\uffef]"
+)
+
 
 def build_cjk_ban(tok, pattern=CJK_RE) -> dict[int, float]:
-    """Precompute {token_id: -100.0} for all non-special vocabulary tokens containing CJK characters.
+    """Precompute {token_id: -100.0} for all non-special vocabulary tokens matching `pattern` (default: CJK).
 
     Also pre-warms the module's normalization and wire-serialization cache so per-request overhead is negligible.
     """
@@ -141,6 +149,11 @@ def build_cjk_ban(tok, pattern=CJK_RE) -> dict[int, float]:
         _entry(ban, n_vocab)
         engine_key(ban)
     return ban
+
+
+def build_non_latin_ban(tok) -> dict[int, float]:
+    """Precompute {token_id: -100.0} for all non-special vocabulary tokens containing non-Latin scripts."""
+    return build_cjk_ban(tok, pattern=NON_LATIN_RE)
 
 
 def merge_biases(base_bias: dict[int, float] | None, req_bias):
