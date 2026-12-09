@@ -913,7 +913,7 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "AP-Q4_K_XL", "AP-Q5_K_M", "AP-Q6_K", "AP-Q8_0")
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "AP-Q4_K_XL", "AP-Q5_K_M", "AP-Q6_K", "AP-Q8_0", "Gyro-M", "Gyro-L")
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
 GSQ_BUILDS = GGUF_BUILDS[6:10]                                # the four GSQ-RCO builds
@@ -924,6 +924,8 @@ GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face
 GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); setup.py builds the file addresses from the repo, this revision and the path
 AGENTION_REPO = "agentionai/Qwen4-35B-A3B-AP-GGUF"
 AGENTION_REVISION = "b78b1c7a7deb18d7a4ff3e8ba97e16c4cfef805c"
+AGENTION_GYRO_REPO = "agentionai/Qwen4-35B-A3B-Gyro-GGUF"
+AGENTION_GYRO_REVISION = "ecf873faf0c636f2f728e36d6a691b470ac2963c"
 #: THE per-quant table (all three at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
@@ -997,6 +999,17 @@ GGUF_QUANTS = {
     "AP-Q8_0": {"title": "AP-Q8_0 (AgentionAI GGUF)", "hint": "straight 8-bit conversion of Qwen4 BF16", "top1": 1.0, "kl": 0.0, "vram_min_gib": 42.0, "extra_gb": 40.0, "trunk_view": 37_500_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0",
                 "repo": AGENTION_REPO, "revision": AGENTION_REVISION, "remote_prefix": "",
                 "shard1": ("Qwen4-35B-A3B-Q8_0-noPLE.gguf", 38_219_235_840, None)},
+    # AgentionAI Gyro GGUFs (agentionai/Qwen4-35B-A3B-Gyro-GGUF): trellis-quantized experts (TQ2_T / TQP6+TQP7) + Q8_0 dense + in-file blk.40 MTP + shared AGENTION_Q8_0 PLE table.
+    "Gyro-M": {"title": "Gyro-M (AgentionAI Gyro GGUF)", "hint": "compact 11.4 GiB TQ2_T trellis quant with Q8_0 dense & in-file MTP", "top1": None, "kl": None, "vram_min_gib": 12.0, "extra_gb": 13.0,
+               "trunk_view": 11_700_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0", "bpw": 2.25,
+               "repo": AGENTION_GYRO_REPO, "revision": AGENTION_GYRO_REVISION, "remote_prefix": "", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+               "backends": ("cuda", "hip", "sycl"),
+               "shard1": ("Qwen4-35B-A3B-Gyro-M-noPLE.gguf", 12_194_528_352, None)},
+    "Gyro-L": {"title": "Gyro-L (AgentionAI Gyro GGUF)", "hint": "15.7 GiB TQP6/TQP7 pair-trellis quant with Q8_0 dense & in-file MTP", "top1": None, "kl": 0.0713, "vram_min_gib": 16.0, "extra_gb": 17.5,
+               "trunk_view": 16_400_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0", "bpw": 3.25,
+               "repo": AGENTION_GYRO_REPO, "revision": AGENTION_GYRO_REVISION, "remote_prefix": "", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+               "backends": ("cuda", "hip", "sycl"),
+               "shard1": ("Qwen4-35B-A3B-Gyro-L-noPLE.gguf", 16_892_148_832, None)},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
