@@ -1,51 +1,57 @@
 # Strata Linux-Only Deployment (`~/.strata`)
 
-Self-contained, compile-only, zero-`sudo` deployment for Debian / Proxmox workstations and home servers.
+Self-contained, compile-only, zero-`sudo` deployment with **one single config file (`~/.strata/config.json`)**, an interactive setup wizard (`strata-ctl setup`), and **one `systemd --user` service (`strata.service`)** that automatically launches your default profile — and remembers the last model selected in the WebUI.
+
+> Running on Proxmox VE? See the complete host + GPU + unprivileged LXC guide in [PROXMOX_LXC.md](PROXMOX_LXC.md).
 
 ## Security & Hygiene Guarantees (Enforced in This Fork)
-- **Zero `sudo`:** Install, compile, update, and restart run strictly as a dedicated unprivileged user (`strata`).
-- **Self-contained `~/.strata/`:** Source, builds, binaries, venv, configs, models, packs, MTP, cache, and logs all live under `~/.strata/`. Only `~/.config/systemd/user/strata@.service` and `~/.local/bin/strata-ctl` live outside it.
+- **Zero `sudo`:** Install, compile, configure, update, and restart run strictly as a dedicated unprivileged user (`strata`).
+- **Self-contained `~/.strata/`:** Source (`~/.strata/src`), builds, binaries, venv, single `config.json`, models, packs, MTP, persistent conversation cache, and logs all live under `~/.strata/`. Only `~/.config/systemd/user/strata.service` and `~/.local/bin/strata-ctl` live outside it.
+- **Single config file (`~/.strata/config.json`, `0600`):** Shared settings (`host`, `port`, `api_key_hashes`, `ban_non_latin`, `sampling`, `env`) live once under `"defaults"`, and each model lives under `"profiles"`. `"default_profile"` is updated automatically whenever you switch models via `strata-ctl use <name>` or the WebUI dropdown.
 - **Compile-only:** Builds natively for the host CPU & GPU; never downloads prebuilt binaries or polls GitHub releases (`STRATA_NO_ACQUIRE=1`, `STRATA_NO_HANDOVER=1`, `STRATA_UPDATE_CHECK=0`).
-- **Offline by default:** `systemd` starts `serve.server` with `--offline`.
+- **Offline by default:** `strata.service` starts `serve.server` with `--offline`.
 - **`data:`-only Vision:** Outbound HTTP(S) image fetching (SSRF) and local file reads are unconditionally disabled in `Vision.load`.
-- **Hashed API keys:** Plaintext `api_key` in JSON configs is rejected; only `sha256:<hex>` digests (`api_key_hashes`) are stored on disk (`chmod 600`).
+- **Hashed API keys:** Plaintext `api_key` in JSON configs is rejected; only `sha256:<hex>` digests (`api_key_hashes`) are stored on disk (`0600`).
 
-## 1. One-Time Dedicated User Setup (as admin)
+## 1. One-Time Dedicated User Setup (as admin on Debian / Ubuntu)
 ```bash
 sudo useradd -m -s /bin/bash -G video,render strata
 sudo chmod 700 /home/strata
 sudo loginctl enable-linger strata
-# Ensure build prerequisites exist once:
-sudo apt-get install -y git cmake ninja-build g++ python3 python3-venv nvidia-cuda-toolkit
+# Install build prerequisites once (CUDA 12.9 for Pascal sm_61, or CUDA 12/13 for Turing+):
+sudo apt-get update && sudo apt-get install -y \
+  git ninja-build build-essential ccache pkg-config python3 python3-venv python3-dev libcurl4-openssl-dev
 ```
 
-## 2. Install & Compile (as `strata`, zero `sudo`)
+## 2. Clone & Compile (as `strata`, zero `sudo`)
 ```bash
 git clone https://github.com/lorenzoaspesi/Strata.git ~/.strata/src
 ~/.strata/src/deploy/install.sh
-# For Pascal (sm_61) on a CUDA 13 host using the CUDA 12 Docker builder:
-# ~/.strata/src/deploy/install.sh --cuda-arch "61-real;61-virtual" --docker strata-cuda12-builder:12.9.1
 ```
+`install.sh` auto-detects your GPU compute capability (`nvidia-smi`), installs `cmake>=3.28` into `~/.strata/venv` if the distro CMake is older, compiles `strata`, `strata-q4lite`, and `strata-inkling` natively, and installs `strata.service`.
 
-## 3. Configure & Run
+## 3. Interactive Setup & Daily Use (Never Touch `systemctl` Again)
 ```bash
-# Generate a hashed API key (prints raw key once, stores sha256 in ~/.strata/config/settings.json)
-strata-ctl keygen
+# Optional: symlink existing GGUFs/packs/MTP into ~/.strata first
+strata-ctl import-models /path/to/Strata-data
 
-# Import existing models/packs (symlinks in-place, no re-download)
-strata-ctl import-models /mnt/ssd/models
+# Interactive wizard: sets host/port, hashed API key, sampling, disk cache, and model profiles
+strata-ctl setup
 
-# Import a portable profile template
-strata-ctl import-config ~/.strata/src/deploy/templates/qwen4-35b-gyro-m-256k.json
+# Add another model profile later without touching existing ones
+strata-ctl add-profile
 
-# Start & enable on boot
-strata-ctl enable qwen4-35b-gyro-m-256k
-strata-ctl start  qwen4-35b-gyro-m-256k
-strata-ctl logs   qwen4-35b-gyro-m-256k -f
+# Switch active model anytime (CLI or WebUI dropdown — both persist default_profile!)
+strata-ctl list
+strata-ctl use <profile>
+
+# Logs & status
+strata-ctl status
+strata-ctl logs -f
 ```
 
 ## 4. Routine Updates (zero `sudo`)
 ```bash
 strata-ctl update
 ```
-Pulls the latest fork commits, runs an incremental native rebuild, refreshes the venv, and restarts any active `strata@*.service` instances.
+Pulls the latest fork commits into `~/.strata/src`, runs an incremental native rebuild (`ccache`), refreshes the venv, and restarts `strata.service` if running.

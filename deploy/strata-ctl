@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-only, zero-sudo management CLI for self-contained ~/.strata deployments."""
+"""Linux-only, zero-sudo management CLI for self-contained ~/.strata deployments (single config.json)."""
 from __future__ import annotations
 
 import argparse
@@ -8,15 +8,16 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 STRATA_HOME = Path(os.environ.get("STRATA_HOME") or Path.home() / ".strata").expanduser()
-CONFIG_DIR = STRATA_HOME / "config"
-SETTINGS_PATH = CONFIG_DIR / "settings.json"
+CONFIG_PATH = STRATA_HOME / "config.json"
+SERVICE_NAME = "strata.service"
 SHA256_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+SHARED_DEFAULT_KEYS = ("host", "port", "api_key_hashes", "ban_cjk", "ban_non_latin", "vram_elastic")
 
 
 def _hash_key(raw: str) -> str:
@@ -26,43 +27,67 @@ def _hash_key(raw: str) -> str:
     return "sha256:" + hashlib.sha256(s.encode("utf-8")).hexdigest()
 
 
-def _write_private_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+def _load_config() -> dict:
+    if CONFIG_PATH.is_file():
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            data.setdefault("default_profile", "")
+            data.setdefault("defaults", {})
+            data.setdefault("profiles", {})
+            return data
+    return {
+        "default_profile": "",
+        "defaults": {
+            "host": "127.0.0.1",
+            "port": 18931,
+            "api_key_hashes": [],
+            "ban_non_latin": True,
+            "vram_elastic": True,
+            "sampling": {
+                "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
+                "presence_penalty": 0.0, "repetition_penalty": 1.0,
+            },
+            "env": {
+                "STRATA_NO_ARENA_THP": "1", "STRATA_PREFILL_WARM": "0",
+                "STRATA_WINDOW_WARM": "0", "STRATA_ARENA_RAM_WAIT_S": "0",
+            },
+        },
+        "profiles": {},
+    }
+
+
+def _save_config(data: dict) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    tmp.replace(CONFIG_PATH)
 
 
 def _systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["systemctl", "--user", *args], check=check)
 
 
-def _active_profiles() -> list[str]:
-    r = subprocess.run(
-        ["systemctl", "--user", "list-units", "--type=service", "--state=active", "--no-legend", "strata@*.service"],
-        capture_output=True, text=True, check=False,
-    )
-    out = []
-    for line in r.stdout.splitlines():
-        unit = line.split()[0] if line.split() else ""
-        if unit.startswith("strata@") and unit.endswith(".service"):
-            out.append(unit[len("strata@"):-len(".service")])
-    return out
+def _is_active() -> bool:
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME], check=False)
+        return r.returncode == 0
+    except FileNotFoundError:
+        return False
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
     token = "sk-strata-" + secrets.token_urlsafe(24)
     digest = _hash_key(token)
-    target = CONFIG_DIR / f"{args.profile}.json" if args.profile else SETTINGS_PATH
-    data = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
-    hashes = [] if args.replace else list(data.get("api_key_hashes") or [])
+    cfg = _load_config()
+    defaults = cfg.setdefault("defaults", {})
+    hashes = [] if args.replace else list(defaults.get("api_key_hashes") or [])
     if digest not in hashes:
         hashes.append(digest)
-    data["api_key_hashes"] = hashes
-    data.pop("api_key", None)
-    _write_private_json(target, data)
-    print(f"Generated API key (save this now — only its sha256 hash is stored in {target}):")
+    defaults["api_key_hashes"] = hashes
+    defaults.pop("api_key", None)
+    _save_config(cfg)
+    print(f"Generated API key (save this now — only its sha256 hash is stored in {CONFIG_PATH}):")
     print(f"  {token}")
     print(f"  {digest}")
     return 0
@@ -77,7 +102,6 @@ def cmd_import_models(args: argparse.Namespace) -> int:
         (STRATA_HOME / sub).mkdir(parents=True, exist_ok=True)
 
     linked = 0
-    # If source has models/, packs/, or mtp/ subdirectories, symlink each child inside them
     structured = False
     for sub in ("models", "packs", "mtp"):
         d = src / sub
@@ -92,7 +116,6 @@ def cmd_import_models(args: argparse.Namespace) -> int:
                 print(f"  link: {dst} -> {item}")
                 linked += 1
 
-    # Otherwise, symlink any .gguf files or model subdirectories directly into ~/.strata/models/
     if not structured:
         if src.is_file() and src.suffix.lower() == ".gguf":
             dst = STRATA_HOME / "models" / src.name
@@ -121,28 +144,57 @@ def cmd_import_models(args: argparse.Namespace) -> int:
     return 0
 
 
-def _sanitize_profile(data: dict, name: str, *, rewrite_legacy: bool = False) -> dict:
-    out = dict(data)
-    # Convert legacy plaintext api_key to sha256 hash
-    raw_key = out.pop("api_key", None)
+def _merge_profile_into_config(cfg: dict, name: str, raw_prof: dict, *, rewrite_legacy: bool = False) -> None:
+    prof = dict(raw_prof)
+    defaults = cfg.setdefault("defaults", {})
+    # Lift plaintext api_key into defaults.api_key_hashes (never keep plaintext)
+    raw_key = prof.pop("api_key", None)
     if raw_key and isinstance(raw_key, str) and raw_key.lower() not in ("none", "false"):
-        hashes = list(out.get("api_key_hashes") or [])
+        hashes = list(defaults.get("api_key_hashes") or [])
         h = _hash_key(raw_key)
         if h not in hashes:
             hashes.append(h)
-        out["api_key_hashes"] = hashes
+        defaults["api_key_hashes"] = hashes
+    if prof.get("api_key_hashes"):
+        hashes = list(defaults.get("api_key_hashes") or [])
+        for h in prof.pop("api_key_hashes"):
+            if h not in hashes:
+                hashes.append(h)
+        defaults["api_key_hashes"] = hashes
     if rewrite_legacy:
-        exe = Path(str(out.get("exe", "strata"))).name
-        out["exe"] = f"$STRATA_HOME/bin/{exe}"
-        out["log"] = f"$STRATA_HOME/logs/{name}.engine.log"
-        out["cwd"] = "$STRATA_HOME/src/terminal"
-        out.pop("lib_dirs", None)
-    return out
+        exe = Path(str(prof.get("exe", "strata"))).name
+        prof["exe"] = f"$STRATA_HOME/bin/{exe}"
+        prof["log"] = f"$STRATA_HOME/logs/{name}.engine.log"
+        prof["cwd"] = "$STRATA_HOME/src/terminal"
+        prof.pop("lib_dirs", None)
+    # Strip fields identical to defaults so profiles stay minimal
+    for k in SHARED_DEFAULT_KEYS:
+        if k in prof and k in defaults and prof[k] == defaults[k]:
+            prof.pop(k, None)
+    cfg.setdefault("profiles", {})[name] = prof
+    if not cfg.get("default_profile"):
+        cfg["default_profile"] = name
 
 
 def cmd_import_config(args: argparse.Namespace) -> int:
     src = Path(args.path).expanduser().resolve()
-    files = [src] if src.is_file() else sorted(src.glob("*.json"))
+    cfg = _load_config()
+    if src.is_file():
+        data = json.loads(src.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict) and isinstance(data.get("profiles"), dict):
+            # Importing another unified config.json
+            if isinstance(data.get("defaults"), dict):
+                cfg["defaults"] = {**cfg.get("defaults", {}), **data["defaults"]}
+            for pname, pdata in data["profiles"].items():
+                _merge_profile_into_config(cfg, pname, pdata)
+            if data.get("default_profile") and data["default_profile"] in cfg["profiles"]:
+                cfg["default_profile"] = data["default_profile"]
+            _save_config(cfg)
+            print(f"Merged unified config ({len(data['profiles'])} profile(s)) into {CONFIG_PATH}")
+            return 0
+        files = [src]
+    else:
+        files = sorted(src.glob("*.json"))
     if not files:
         print(f"ERROR: no JSON config found at {src}", file=sys.stderr)
         return 1
@@ -151,40 +203,54 @@ def cmd_import_config(args: argparse.Namespace) -> int:
             continue
         name = args.name if (args.name and len(files) == 1) else f.stem
         data = json.loads(f.read_text(encoding="utf-8-sig"))
-        data = _sanitize_profile(data, name)
-        dst = CONFIG_DIR / f"{name}.json"
-        _write_private_json(dst, data)
-        print(f"Imported profile '{name}' -> {dst}")
+        _merge_profile_into_config(cfg, name, data)
+        print(f"Imported profile '{name}' into {CONFIG_PATH}")
+    _save_config(cfg)
     return 0
 
 
-def cmd_migrate_legacy(args: argparse.Namespace) -> int:
+def cmd_migrate_legacy(_args: argparse.Namespace) -> int:
     legacy_dir = Path.home() / ".local/state/strata/launch"
     if not legacy_dir.is_dir():
         print(f"No legacy launch directory found at {legacy_dir}")
         return 0
+    cfg = _load_config()
     count = 0
     for f in sorted(legacy_dir.glob("*.json")):
         if f.name.endswith(".tune.json"):
             continue
-        name = f.stem
         data = json.loads(f.read_text(encoding="utf-8-sig"))
-        data = _sanitize_profile(data, name, rewrite_legacy=True)
-        dst = CONFIG_DIR / f"{name}.json"
-        _write_private_json(dst, data)
-        print(f"Migrated '{name}' -> {dst}")
+        _merge_profile_into_config(cfg, f.stem, data, rewrite_legacy=True)
+        print(f"Migrated '{f.stem}' -> {CONFIG_PATH}")
         count += 1
+    _save_config(cfg)
     for legacy_data in (Path.home() / "Strata-data", Path.home() / "Strata"):
         if legacy_data.is_dir():
             print(f"Linking legacy data from {legacy_data} ...")
             cmd_import_models(argparse.Namespace(source=str(legacy_data)))
-    print(f"Migrated {count} profile(s) into {CONFIG_DIR}.")
+    print(f"Migrated {count} profile(s) into {CONFIG_PATH} (default: {cfg.get('default_profile')!r}).")
+    return 0
+
+
+def cmd_use(args: argparse.Namespace) -> int:
+    cfg = _load_config()
+    profiles = cfg.get("profiles") or {}
+    if args.profile not in profiles:
+        avail = ", ".join(sorted(profiles)) or "(none)"
+        print(f"ERROR: unknown profile '{args.profile}' (available: {avail})", file=sys.stderr)
+        return 1
+    cfg["default_profile"] = args.profile
+    _save_config(cfg)
+    print(f"Default profile set to '{args.profile}' in {CONFIG_PATH}.")
+    if not args.no_restart and _is_active():
+        print(f"Restarting {SERVICE_NAME} ...")
+        return _systemctl("restart", SERVICE_NAME, check=False).returncode
     return 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
     src = (STRATA_HOME / "src").resolve()
-    active = _active_profiles()
+    was_active = _is_active()
     print(f"[strata-ctl] Pulling {src} ...")
     subprocess.run(["git", "-C", str(src), "pull", "--ff-only"], check=True)
     install_cmd = [str(src / "deploy/install.sh"), "--home", str(STRATA_HOME)]
@@ -195,49 +261,363 @@ def cmd_update(args: argparse.Namespace) -> int:
     if args.cuda_arch:
         install_cmd += ["--cuda-arch", args.cuda_arch]
     subprocess.run(install_cmd, check=True)
-    for prof in active:
-        print(f"[strata-ctl] Restarting active profile '{prof}' ...")
-        _systemctl("restart", f"strata@{prof}.service")
+    if was_active:
+        print(f"[strata-ctl] Restarting {SERVICE_NAME} ...")
+        _systemctl("restart", SERVICE_NAME)
+    return 0
+
+
+def _detect_gpus() -> list[tuple[int, str, int]]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+            text=True, stderr=subprocess.DEVNULL,
+        )
+        gpus = []
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 3:
+                gpus.append((int(parts[0]), parts[1], int(float(parts[2]))))
+        return gpus
+    except Exception:
+        return []
+
+
+def _detect_ram_gib() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                return max(1, int(line.split()[1]) // (1024 * 1024))
+    except Exception:
+        pass
+    return 0
+
+
+def _rel_strata(p: Path) -> str:
+    try:
+        rel = p.resolve().relative_to(STRATA_HOME.resolve())
+        return f"$STRATA_HOME/{rel.as_posix()}"
+    except Exception:
+        return str(p)
+
+
+def _scan_models() -> tuple[list[Path], list[Path]]:
+    models_dir = STRATA_HOME / "models"
+    models: list[Path] = []
+    ples: list[Path] = []
+    if not models_dir.is_dir():
+        return models, ples
+    for p in sorted(models_dir.rglob("*.gguf")):
+        low = p.name.lower()
+        if "mmproj" in low or low.startswith("mtp-"):
+            continue
+        m_shard = re.search(r"-(\d{5})-of-\d{5}\.gguf$", low)
+        if m_shard and int(m_shard.group(1)) > 1:
+            continue
+        if "-ple." in low or low.endswith("_ple.gguf") or low.endswith("-ple.gguf"):
+            ples.append(p)
+        else:
+            models.append(p)
+    return models, ples
+
+
+def _scan_packs() -> list[Path]:
+    packs_dir = STRATA_HOME / "packs"
+    if not packs_dir.is_dir():
+        return []
+    return [
+        d for d in sorted(packs_dir.iterdir())
+        if d.is_dir() and ((d / "index.txt").is_file() or (d / "dense.bin").is_file())
+    ]
+
+
+def _scan_mtps() -> list[Path]:
+    mtp_dir = STRATA_HOME / "mtp"
+    if not mtp_dir.is_dir():
+        return []
+    out: list[Path] = []
+    for p in sorted(mtp_dir.iterdir()):
+        if p.name.startswith("patch-") or p.name == "rt":
+            continue
+        if p.is_file() and p.suffix.lower() == ".gguf":
+            out.append(p)
+        elif p.is_dir() and (any(p.glob("*.bin")) or any(p.glob("*.gguf"))):
+            out.append(p)
+    return out
+
+
+def _best_match(target: str, candidates: list[Path]) -> int:
+    if not candidates:
+        return -1
+    toks = set(re.findall(r"[a-z0-9]+", target.lower()))
+    best_i, best_score = 0, -1
+    for i, c in enumerate(candidates):
+        ctoks = set(re.findall(r"[a-z0-9]+", c.name.lower()))
+        score = len(toks & ctoks)
+        if score > best_score:
+            best_i, best_score = i, score
+    return best_i if best_score > 0 else 0
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default != "" else ""
+    ans = input(f"{prompt}{suffix}: ").strip()
+    return ans if ans else default
+
+
+def _ask_bool(prompt: str, default: bool = True) -> bool:
+    hint = "Y/n" if default else "y/N"
+    ans = input(f"{prompt} [{hint}]: ").strip().lower()
+    if not ans:
+        return default
+    return ans in ("y", "yes", "1", "true")
+
+
+def _ask_choice(title: str, items: list[str], default_idx: int = 0, allow_none: bool = False) -> int:
+    print(f"\n{title}:")
+    offset = 1
+    if allow_none:
+        print("  0) (none)")
+    for i, label in enumerate(items):
+        mark = " (default)" if i == default_idx else ""
+        print(f"  {i + offset}) {label}{mark}")
+    def_str = str(default_idx + offset) if 0 <= default_idx < len(items) else ("0" if allow_none else "1")
+    while True:
+        raw = _ask("Select number", def_str)
+        try:
+            n = int(raw)
+            if allow_none and n == 0:
+                return -1
+            if offset <= n < offset + len(items):
+                return n - offset
+        except ValueError:
+            pass
+        print("  Invalid choice, try again.")
+
+
+def _parse_ctx(raw: str) -> int:
+    s = raw.strip().lower()
+    if s.endswith("k"):
+        return int(float(s[:-1]) * 1024)
+    if s.endswith("m"):
+        return int(float(s[:-1]) * 1024 * 1024)
+    return int(s)
+
+
+def _wizard_add_profile(cfg: dict, gpus: list[tuple[int, str, int]], spill_gib: int, ram_cache_mib: int) -> str | None:
+    models, ples = _scan_models()
+    packs = _scan_packs()
+    mtps = _scan_mtps()
+    if not models:
+        print(f"\nNo GGUF models found under {STRATA_HOME / 'models'}.")
+        print("Place or symlink models there first (e.g. `strata-ctl import-models /path/to/models`).")
+        return None
+
+    mi = _ask_choice("Select model GGUF", [f"{m.parent.name}/{m.name}" for m in models], 0)
+    model_path = models[mi]
+    model_stem = model_path.stem.replace("-noPLE", "")
+
+    pack_path: Path | None = None
+    if packs:
+        pi = _ask_choice(
+            "Select pack directory",
+            [p.name for p in packs],
+            _best_match(model_stem, packs),
+            allow_none=True,
+        )
+        if pi >= 0:
+            pack_path = packs[pi]
+
+    ple_path: Path | None = None
+    ple_candidates = list(ples) + [m for m in models if m != model_path and "nople" not in m.name.lower()]
+    if ple_candidates and ("nople" in model_path.name.lower() or "qwen4" in model_stem.lower()):
+        pli = _ask_choice(
+            "Select PLE GGUF (dedicated PLE file or full Qwen4 GGUF)",
+            [f"{p.parent.name}/{p.name}" for p in ple_candidates],
+            _best_match(model_stem, ple_candidates),
+            allow_none=True,
+        )
+        if pli >= 0:
+            ple_path = ple_candidates[pli]
+
+    mtp_path: Path | None = None
+    if mtps:
+        mti = _ask_choice(
+            "Select MTP draft model",
+            [m.name for m in mtps],
+            _best_match(model_stem, mtps),
+            allow_none=True,
+        )
+        if mti >= 0:
+            mtp_path = mtps[mti]
+
+    is_qwen4 = "qwen4" in model_stem.lower()
+    default_bin = "strata-q4lite" if (is_qwen4 and (STRATA_HOME / "bin/strata-q4lite").is_file()) else "strata"
+    exe_name = _ask("Engine binary (strata / strata-q4lite)", default_bin)
+
+    ctx_raw = _ask("Max context length (e.g. 64k, 128k, 256k, 1m)", "128k")
+    max_ctx = _parse_ctx(ctx_raw)
+    kv_type = _ask("KV cache quantization (int8 / fp16)", "int8")
+    ple_io = _ask("PLE I/O mode (direct / ram)", "direct") if ple_path else ""
+
+    n_gpus = len(gpus)
+    split_gpus = 1
+    pipe_win = 0
+    if n_gpus >= 2:
+        if _ask_bool(f"Use layer-split across all {n_gpus} GPUs?", True):
+            split_gpus = n_gpus
+            if _ask_bool("Enable --pipeline-windows 1 (faster when experts fit in VRAM)?", "gyro-m" in model_stem.lower()):
+                pipe_win = 1
+
+    ctx_tag = f"{max_ctx // 1024}k" if max_ctx < 1048576 else f"{max_ctx // 1048576}m"
+    suggested_name = re.sub(r"[^a-z0-9]+", "-", model_stem.lower()).strip("-") + f"-{ctx_tag}"
+    prof_name = _ask("Profile name", suggested_name)
+
+    eng_args: list[str] = []
+    if pack_path:
+        eng_args += ["--pack", _rel_strata(pack_path)]
+    eng_args += ["--native", _rel_strata(model_path)]
+    if ple_path:
+        eng_args += ["--ple-gguf", _rel_strata(ple_path), "--ple-io", ple_io]
+    if mtp_path:
+        eng_args += ["--mtp", _rel_strata(mtp_path), "--spec", "3"]
+    if split_gpus >= 2:
+        eng_args += ["--split", str(split_gpus)]
+        if pipe_win > 0:
+            eng_args += ["--pipeline-windows", str(pipe_win)]
+    eng_args += [
+        "--expert-cache", "auto",
+        "--prefill", "2048",
+        "--max-context", str(max_ctx),
+        "--kv", kv_type,
+        "--kv-resident", "4096",
+        "--session-save-reclaim",
+        "--conversation-cache-mib", str(ram_cache_mib),
+        "--conversation-cache-min-free-mib", "768",
+    ]
+    if spill_gib > 0:
+        eng_args += [
+            "--conversation-spill-dir", "$STRATA_HOME/cache",
+            "--conversation-spill-mib", str(spill_gib * 1024),
+            "--conversation-spill-persist",
+        ]
+
+    prof: dict = {
+        "exe": f"$STRATA_HOME/bin/{exe_name}",
+        "args": eng_args,
+        "cwd": "$STRATA_HOME/src/terminal",
+        "model_name": re.sub(r"[^a-zA-Z0-9._-]+", "-", model_stem.lower()).strip("-"),
+        "log": f"$STRATA_HOME/logs/{prof_name}.engine.log",
+    }
+    if pack_path and (pack_path / "tokenizer").is_dir():
+        prof["tokenizer"] = f"{_rel_strata(pack_path)}/tokenizer"
+
+    cfg.setdefault("profiles", {})[prof_name] = prof
+    if not cfg.get("default_profile") or _ask_bool(f"Set '{prof_name}' as default profile?", True):
+        cfg["default_profile"] = prof_name
+    print(f"Saved profile '{prof_name}' into {CONFIG_PATH}.")
+    return prof_name
+
+
+def cmd_setup(_args: argparse.Namespace) -> int:
+    cfg = _load_config()
+    defaults = cfg.setdefault("defaults", {})
+    sampling = defaults.setdefault("sampling", {
+        "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
+        "presence_penalty": 0.0, "repetition_penalty": 1.0,
+    })
+
+    gpus = _detect_gpus()
+    ram_gib = _detect_ram_gib()
+    print("=== Strata Interactive Setup ===")
+    if gpus:
+        gpu_desc = ", ".join(f"GPU{i} {n} ({m} MiB)" for i, n, m in gpus)
+        print(f"Hardware: {gpu_desc} | RAM: {ram_gib} GiB")
+    else:
+        print(f"Hardware: (no NVIDIA GPU detected) | RAM: {ram_gib} GiB")
+    print(f"Config:   {CONFIG_PATH}\n")
+
+    defaults["host"] = _ask("Listen host (0.0.0.0 for LAN, 127.0.0.1 for local only)", str(defaults.get("host", "0.0.0.0")))
+    defaults["port"] = int(_ask("Listen port", str(defaults.get("port", 18931))))
+
+    if not defaults.get("api_key_hashes"):
+        if _ask_bool("No API key configured. Generate a hashed API key now?", True):
+            token = "sk-strata-" + secrets.token_urlsafe(24)
+            digest = _hash_key(token)
+            defaults["api_key_hashes"] = [digest]
+            defaults.pop("api_key", None)
+            print(f"\n  Generated API key (save this now — only its sha256 hash is stored):\n    {token}\n")
+    else:
+        print(f"  Keeping existing {len(defaults['api_key_hashes'])} hashed API key(s) (use `strata-ctl keygen` to rotate).")
+
+    defaults["ban_non_latin"] = _ask_bool("Enable non-Latin script token ban (recommended for Italian/EU languages)?", bool(defaults.get("ban_non_latin", True)))
+    sampling["temperature"] = float(_ask("Default temperature", str(sampling.get("temperature", 1.0))))
+    sampling["top_p"] = float(_ask("Default top_p", str(sampling.get("top_p", 0.95))))
+    sampling["min_p"] = float(_ask("Default min_p", str(sampling.get("min_p", 0.08))))
+
+    spill_gib = int(_ask("Persistent disk conversation cache size in GiB under ~/.strata/cache (0 = off)", "256"))
+    ram_cache_mib = int(_ask("RAM conversation cache budget in MiB (0 = disk-only spill)", "4096"))
+
+    while _ask_bool("Add / configure a model profile now?", not bool(cfg.get("profiles"))):
+        if _wizard_add_profile(cfg, gpus, spill_gib, ram_cache_mib) is None:
+            break
+
+    _save_config(cfg)
+    print(f"\nWrote {CONFIG_PATH} (default_profile={cfg.get('default_profile')!r}).")
+
+    if cfg.get("default_profile") and _ask_bool("Enable and start/restart strata.service now?", True):
+        _systemctl("enable", SERVICE_NAME, check=False)
+        _systemctl("restart", SERVICE_NAME, check=False)
+        _systemctl("status", "--no-pager", SERVICE_NAME, check=False)
+    return 0
+
+
+def cmd_add_profile(_args: argparse.Namespace) -> int:
+    cfg = _load_config()
+    gpus = _detect_gpus()
+    spill_gib = int(_ask("Persistent disk conversation cache size in GiB under ~/.strata/cache (0 = off)", "256"))
+    ram_cache_mib = int(_ask("RAM conversation cache budget in MiB (0 = disk-only spill)", "4096"))
+    name = _wizard_add_profile(cfg, gpus, spill_gib, ram_cache_mib)
+    if name:
+        _save_config(cfg)
     return 0
 
 
 def cmd_list(_args: argparse.Namespace) -> int:
-    active = set(_active_profiles())
-    if not CONFIG_DIR.is_dir():
-        print("(no profiles)")
+    cfg = _load_config()
+    profiles = cfg.get("profiles") or {}
+    default = cfg.get("default_profile") or ""
+    active = _is_active()
+    if not profiles:
+        print(f"(no profiles in {CONFIG_PATH})")
         return 0
-    for f in sorted(CONFIG_DIR.glob("*.json")):
-        if f.name == "settings.json":
-            continue
-        mark = "* active" if f.stem in active else "  stopped"
-        print(f"  {f.stem:32s} {mark}")
+    for name in sorted(profiles):
+        is_def = name == default
+        tag = "* default (running)" if (is_def and active) else ("* default" if is_def else "")
+        model = profiles[name].get("model_name", "")
+        print(f"  {name:30s} {model:30s} {tag}")
     return 0
 
 
 def cmd_service(action: str, args: argparse.Namespace) -> int:
     if action == "logs":
-        cmd = ["journalctl", "--user", "-u", f"strata@{args.profile}.service", "-n", str(args.lines)]
+        cmd = ["journalctl", "--user", "-u", SERVICE_NAME, "-n", str(args.lines)]
         if args.follow:
             cmd.append("-f")
         return subprocess.run(cmd, check=False).returncode
-    if action == "status" and not args.profile:
-        active = _active_profiles()
-        if not active:
-            print("No active strata@*.service instances.")
-            return 0
-        for p in active:
-            _systemctl("status", "--no-pager", f"strata@{p}.service", check=False)
-        return 0
-    unit = f"strata@{args.profile}.service"
-    return _systemctl(action, unit, check=False).returncode
+    if action == "status":
+        return _systemctl("status", "--no-pager", SERVICE_NAME, check=False).returncode
+    return _systemctl(action, SERVICE_NAME, check=False).returncode
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="strata-ctl", description="Manage self-contained ~/.strata Linux deployments")
+    ap = argparse.ArgumentParser(prog="strata-ctl", description="Manage self-contained ~/.strata Linux deployment")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_kg = sub.add_parser("keygen", help="Generate API key and store only its sha256 hash")
-    p_kg.add_argument("--profile", help="Store in <profile>.json instead of global settings.json")
+    sub.add_parser("setup", help="Interactive setup wizard for defaults, API key, cache, and model profiles").set_defaults(fn=cmd_setup)
+    sub.add_parser("add-profile", help="Interactively add or update a model profile in ~/.strata/config.json").set_defaults(fn=cmd_add_profile)
+
+    p_kg = sub.add_parser("keygen", help="Generate API key and store only its sha256 hash in config.json")
     p_kg.add_argument("--replace", action="store_true", help="Replace existing hashes instead of appending")
     p_kg.set_defaults(fn=cmd_keygen)
 
@@ -245,33 +625,33 @@ def main() -> int:
     p_im.add_argument("source", help="Directory or GGUF file to import")
     p_im.set_defaults(fn=cmd_import_models)
 
-    p_ic = sub.add_parser("import-config", help="Import portable profile JSON(s) into ~/.strata/config")
-    p_ic.add_argument("path", help="Profile JSON file or directory of profiles")
-    p_ic.add_argument("--name", help="Override profile name (single file only)")
+    p_ic = sub.add_parser("import-config", help="Import profile JSON(s) or unified config.json into ~/.strata/config.json")
+    p_ic.add_argument("path", help="Profile JSON file, unified config.json, or directory")
+    p_ic.add_argument("--name", help="Override profile name (single profile file only)")
     p_ic.set_defaults(fn=cmd_import_config)
 
-    p_ml = sub.add_parser("migrate-legacy", help="Migrate ~/.local/state/strata/launch profiles into ~/.strata")
+    p_ml = sub.add_parser("migrate-legacy", help="Migrate ~/.local/state/strata/launch profiles into ~/.strata/config.json")
     p_ml.set_defaults(fn=cmd_migrate_legacy)
 
-    p_up = sub.add_parser("update", help="git pull, rebuild binaries, refresh venv, restart active profiles")
+    p_use = sub.add_parser("use", help="Set default_profile in config.json and restart strata.service if running")
+    p_use.add_argument("profile", help="Profile name to activate")
+    p_use.add_argument("--no-restart", action="store_true", help="Update default_profile without restarting")
+    p_use.set_defaults(fn=cmd_use)
+
+    p_up = sub.add_parser("update", help="git pull, rebuild binaries, refresh venv, restart strata.service")
     p_up.add_argument("--skip-build", action="store_true")
     p_up.add_argument("--docker", help="Build inside Docker image")
     p_up.add_argument("--cuda-arch", help="CMake CUDA arch override")
     p_up.set_defaults(fn=cmd_update)
 
-    sub.add_parser("list", help="List configured profiles").set_defaults(fn=cmd_list)
+    sub.add_parser("list", help="List profiles in ~/.strata/config.json").set_defaults(fn=cmd_list)
 
-    for act in ("start", "stop", "restart", "enable", "disable"):
-        p = sub.add_parser(act, help=f"systemctl --user {act} strata@<profile>")
-        p.add_argument("profile")
-        p.set_defaults(fn=lambda a, _act=act: cmd_service(_act, a))
+    for act in ("start", "stop", "restart", "enable", "disable", "status"):
+        sub.add_parser(act, help=f"systemctl --user {act} {SERVICE_NAME}").set_defaults(
+            fn=lambda a, _act=act: cmd_service(_act, a)
+        )
 
-    p_st = sub.add_parser("status", help="Show status of a profile (or all active)")
-    p_st.add_argument("profile", nargs="?")
-    p_st.set_defaults(fn=lambda a: cmd_service("status", a))
-
-    p_lg = sub.add_parser("logs", help="Show journald logs for a profile")
-    p_lg.add_argument("profile")
+    p_lg = sub.add_parser("logs", help=f"Show journald logs for {SERVICE_NAME}")
     p_lg.add_argument("-f", "--follow", action="store_true")
     p_lg.add_argument("-n", "--lines", type=int, default=80)
     p_lg.set_defaults(fn=lambda a: cmd_service("logs", a))
