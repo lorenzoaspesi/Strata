@@ -560,8 +560,14 @@ function render(m) {
   const last = (m.requests || [])[0];
   // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
   // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
-  const localLoad = live.state === "unloaded" && (busy != null || imageBusy);
-  if (modelOp === "load") {
+  const ld = health && health.loading;
+  const localLoad = live.state === "unloaded" && (busy != null || imageBusy || (ld && ld.state === "loading"));
+  if (ld && ld.state === "error") {
+    setPill("error", "Load failed");
+  } else if (ld && ld.state === "loading") {
+    const p = Math.max(0, Math.min(100, Number(ld.percent) || 0));
+    setPill("reading", `Loading · ${p}%`);
+  } else if (modelOp === "load") {
     setPill("idle", tr("model.loading", "Loading…"));
   } else if (modelOp === "unload") {
     setPill("idle", tr("model.unloading", "Unloading…"));
@@ -823,7 +829,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
-  const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
+  const ldNow = health && health.loading && health.loading.state === "loading";
+  const starting = ldNow || modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
   const on = !modelOp && live.queued > 0 ? "queued" : live.state;
   for (const b of document.querySelectorAll("#state-badges .st-badge")) {
     const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
