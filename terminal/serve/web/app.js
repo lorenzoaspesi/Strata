@@ -141,11 +141,63 @@ function renderEmptyChat() {
                                         : tr("composer.attach", "Attach a text file (or drop it here). Pictures are not available with this model.");
   $("chat-empty-sub").textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
 }
+let _loadPollTimer = null;
+function renderLoadBanner(h) {
+  const bar = $("load-banner"), txt = $("load-text"), pct = $("load-pct"), fill = $("load-fill");
+  if (!bar || !txt || !pct || !fill) return;
+  const ld = h && h.loading;
+  if (!ld || ld.state === "ready" || ld.state === "unloaded") {
+    bar.hidden = true;
+    bar.dataset.state = ld ? ld.state : "ready";
+    return;
+  }
+  bar.hidden = false;
+  bar.dataset.state = ld.state;
+  const prof = ld.profile ? `${ld.profile}: ` : "";
+  if (ld.state === "error") {
+    txt.textContent = `${prof}${ld.stage}${ld.error ? " — " + ld.error : ""}`;
+    pct.textContent = "Error";
+    fill.style.width = "100%";
+  } else {
+    const p = Math.max(0, Math.min(100, Number(ld.percent) || 0));
+    const el = ld.elapsed_s ? ` (${ld.elapsed_s}s)` : "";
+    txt.textContent = `Loading ${prof}${ld.stage}${el}`;
+    pct.textContent = `${p}%`;
+    fill.style.width = `${p}%`;
+  }
+}
+function scheduleLoadPoll() {
+  if (_loadPollTimer) return;
+  _loadPollTimer = setTimeout(async () => {
+    _loadPollTimer = null;
+    try {
+      const hr = await fetch("health");
+      if (hr.ok) {
+        const h = await hr.json();
+        health = h;
+        renderLoadBanner(h);
+        if (h && h.loading && h.loading.state === "loading") {
+          scheduleLoadPoll();
+        } else if (h && h.loaded) {
+          renderEmptyChat();
+          syncThinkingUI();
+          loadProfiles();
+        }
+      } else {
+        scheduleLoadPoll();
+      }
+    } catch (e) {
+      scheduleLoadPoll();
+    }
+  }, 1500);
+}
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
     // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
+    renderLoadBanner(health);
+    if (health && health.loading && health.loading.state === "loading") scheduleLoadPoll();
     renderEmptyChat();
     syncThinkingUI();
     loadProfiles();
@@ -351,6 +403,7 @@ async function switchToProfile(target) {
         const hr = await fetch("health");
         if (hr.ok) {
           const h = await hr.json();
+          renderLoadBanner(h);
           if (h && h.loaded) {
             health = h;
             renderEmptyChat();

@@ -392,3 +392,40 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 /* a message may use the room a wide window gives the chat column (#3176 widened the column; the kit's 720px kept the messages narrow in it) */
 .st-msg { max-width: min(100%, 900px); }
 .st-toast .st-btn { white-space: nowrap; }
+
+.load-banner {
+  padding: 8px 16px 10px;
+  border-bottom: 1px solid var(--st-line);
+  background: var(--st-surface);
+}
+.load-banner[data-state="error"] {
+  border-bottom-color: var(--st-danger, #d9534f);
+}
+.load-banner__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  font-size: var(--st-fs-sm);
+}
+.load-banner__text { color: var(--st-ink-soft); overflow-wrap: anywhere; }
+.load-banner[data-state="error"] .load-banner__text { color: var(--st-danger, #d9534f); }
+.load-banner__pct { color: var(--st-ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.load-banner__track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--st-line);
+  overflow: hidden;
+}
+.load-banner__fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--st-accent, #4f8cff);
+  transition: width 0.4s ease;
+}
+.load-banner[data-state="error"] .load-banner__fill {
+  width: 100%;
+  background: var(--st-danger, #d9534f);
+}

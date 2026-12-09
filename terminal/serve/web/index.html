@@ -47,6 +47,14 @@
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
 </header>
 
+<div class="load-banner" id="load-banner" role="status" aria-live="polite" hidden>
+  <div class="load-banner__row">
+    <span class="load-banner__text" id="load-text">Loading model&hellip;</span>
+    <span class="load-banner__pct" id="load-pct">0%</span>
+  </div>
+  <div class="load-banner__track"><div class="load-banner__fill" id="load-fill"></div></div>
+</div>
+
 <main>
   <!-- ============================ Chat ============================ -->
   <section class="view view--chat" id="view-chat" role="tabpanel" aria-labelledby="tab-btn-chat">

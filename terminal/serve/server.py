@@ -5125,6 +5125,62 @@ class Service:
             room = min(room, shared)
         return room
 
+    def loading_state(self) -> dict:
+        """Report model loading progress (state, percent, stage, elapsed_s, error) for /health and the WebUI progress bar."""
+        prof = getattr(self, "active_profile", None) or self.model
+        if self.loaded():
+            return {"state": "ready", "percent": 100, "stage": "Ready", "elapsed_s": 0, "profile": prof}
+        err = getattr(self, "last_start_error", None)
+        starting = bool(getattr(self.engine, "starting", False))
+        if err and not starting:
+            return {"state": "error", "percent": 0, "stage": "Engine failed to start", "error": err[:400], "profile": prof}
+        if not starting:
+            return {"state": "unloaded", "percent": 0, "stage": "Unloaded", "elapsed_s": 0, "profile": prof}
+        t0 = getattr(self, "_bg_load_started", None) or getattr(self, "started_at", None) or time.monotonic()
+        elapsed = max(0, int(time.monotonic() - t0))
+        pct, stage = 8, "Starting engine…"
+        log_path = None
+        spawn = getattr(self.engine, "spawn", None)
+        if isinstance(spawn, (tuple, list)) and len(spawn) >= 4 and spawn[3]:
+            log_path = Path(spawn[3])
+        if log_path and log_path.is_file():
+            try:
+                raw = log_path.read_bytes()[-16384:].decode("utf-8", "ignore")
+                # Only look at the latest engine start segment
+                marker = "engine started:"
+                if marker in raw:
+                    raw = raw[raw.rfind(marker):]
+                low = raw.lower()
+                if "memory guard" in low or "file tier" in low:
+                    pct, stage = 15, "Reading model weights…"
+                if "expert cache" in low:
+                    pct, stage = 30, "Filling GPU 0 expert cache…"
+                if "pre-filled" in low or "layer split, cuda1" in low:
+                    pct, stage = 52, "Loading GPU 1 expert cache…"
+                if "prompt kernels" in low or "fileexpertsource:" in low:
+                    pct, stage = 65, "Loading RAM expert cache…"
+                    # Smoothly interpolate 65% -> 94% using /proc/<pid>/io read_bytes vs RAM budget
+                    m_bud = re.search(r"RAM budget\s+([0-9.]+)\s*GiB", raw)
+                    proc = getattr(self.engine, "proc", None)
+                    if m_bud and proc and getattr(proc, "pid", None):
+                        try:
+                            bud_b = float(m_bud.group(1)) * (1024 ** 3)
+                            io_txt = Path(f"/proc/{proc.pid}/io").read_text(encoding="utf-8")
+                            m_rb = re.search(r"^read_bytes:\s*(\d+)", io_txt, re.M)
+                            if m_rb and bud_b > 0:
+                                rb = int(m_rb.group(1))
+                                frac = min(1.0, max(0.0, rb / (bud_b * 1.15)))
+                                pct = 65 + int(frac * 29)
+                                stage = f"Loading RAM expert cache ({rb / (1024**3):.1f} / {float(m_bud.group(1)):.1f} GiB)…"
+                        except OSError:
+                            pass
+                if "mtp" in low and ("draft" in low or "loaded" in low):
+                    pct = max(pct, 95)
+                    stage = "Finalizing MTP draft head…"
+            except OSError:
+                pass
+        return {"state": "loading", "percent": pct, "stage": stage, "elapsed_s": elapsed, "profile": prof}
+
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
         or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
@@ -8476,7 +8532,7 @@ def make_handler(svc: Service):
                                  "family": svc.family,
                                  "images": svc.has_vision(), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "loading": svc.loading_state(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -11050,6 +11106,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     if a.engine == "strata" and locals().get("bg_load"):
         def _bg_start_engine() -> None:
+            svc._bg_load_started = time.monotonic()
+            svc.last_start_error = None
             print(f"[strata] WebUI bound on {a.host}:{bound_port}; loading engine in background ...", flush=True)
             try:
                 engine.restart(tries=1)
