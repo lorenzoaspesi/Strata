@@ -155,7 +155,14 @@ run_cmake_build() {
             "${geom_flag[@]}"
         cmake --build "$STRATA_HOME/build/$bdir" --target "$target" -j"$(nproc)"
     fi
-    install -m 755 "$STRATA_HOME/build/$bdir/$target" "$STRATA_HOME/bin/$out_name"
+    if [[ -f "$STRATA_HOME/build/$bdir/$target" ]]; then
+        install -m 755 "$STRATA_HOME/build/$bdir/$target" "$STRATA_HOME/bin/$out_name"
+    elif [[ -f "$STRATA_HOME/build/$bdir/src/inkling2/$target" ]]; then
+        install -m 755 "$STRATA_HOME/build/$bdir/src/inkling2/$target" "$STRATA_HOME/bin/$out_name"
+    else
+        echo "[strata-install] ERROR: built binary '$target' not found in $STRATA_HOME/build/$bdir" >&2
+        exit 1
+    fi
 }
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
