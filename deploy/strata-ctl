@@ -641,7 +641,7 @@ def _wizard_add_profile(cfg: dict, gpus: list[tuple[int, str, int]], spill_gib: 
     if mtp_path:
         eng_args += ["--mtp", _rel_strata(mtp_path), "--spec", "3"]
     if split_gpus >= 2:
-        eng_args += ["--split", str(split_gpus)]
+        eng_args += ["--layer-split", "auto"]
         if pipe_win > 0:
             eng_args += ["--pipeline-windows", str(pipe_win)]
     eng_args += [
