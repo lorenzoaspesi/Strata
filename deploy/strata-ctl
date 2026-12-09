@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Linux-only, zero-sudo management CLI for self-contained ~/.strata deployments."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+STRATA_HOME = Path(os.environ.get("STRATA_HOME") or Path.home() / ".strata").expanduser()
+CONFIG_DIR = STRATA_HOME / "config"
+SETTINGS_PATH = CONFIG_DIR / "settings.json"
+SHA256_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+
+def _hash_key(raw: str) -> str:
+    s = raw.strip()
+    if SHA256_RE.fullmatch(s):
+        return "sha256:" + s[7:].lower()
+    return "sha256:" + hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def _write_private_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def _systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], check=check)
+
+
+def _active_profiles() -> list[str]:
+    r = subprocess.run(
+        ["systemctl", "--user", "list-units", "--type=service", "--state=active", "--no-legend", "strata@*.service"],
+        capture_output=True, text=True, check=False,
+    )
+    out = []
+    for line in r.stdout.splitlines():
+        unit = line.split()[0] if line.split() else ""
+        if unit.startswith("strata@") and unit.endswith(".service"):
+            out.append(unit[len("strata@"):-len(".service")])
+    return out
+
+
+def cmd_keygen(args: argparse.Namespace) -> int:
+    token = "sk-strata-" + secrets.token_urlsafe(24)
+    digest = _hash_key(token)
+    target = CONFIG_DIR / f"{args.profile}.json" if args.profile else SETTINGS_PATH
+    data = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    hashes = [] if args.replace else list(data.get("api_key_hashes") or [])
+    if digest not in hashes:
+        hashes.append(digest)
+    data["api_key_hashes"] = hashes
+    data.pop("api_key", None)
+    _write_private_json(target, data)
+    print(f"Generated API key (save this now — only its sha256 hash is stored in {target}):")
+    print(f"  {token}")
+    print(f"  {digest}")
+    return 0
+
+
+def cmd_import_models(args: argparse.Namespace) -> int:
+    src = Path(args.source).expanduser().resolve()
+    if not src.exists():
+        print(f"ERROR: source path does not exist: {src}", file=sys.stderr)
+        return 1
+    for sub in ("models", "packs", "mtp"):
+        (STRATA_HOME / sub).mkdir(parents=True, exist_ok=True)
+
+    linked = 0
+    # If source has models/, packs/, or mtp/ subdirectories, symlink each child inside them
+    structured = False
+    for sub in ("models", "packs", "mtp"):
+        d = src / sub
+        if d.is_dir():
+            structured = True
+            for item in sorted(d.iterdir()):
+                dst = STRATA_HOME / sub / item.name
+                if dst.exists() or dst.is_symlink():
+                    print(f"  skip (exists): {dst}")
+                    continue
+                dst.symlink_to(item)
+                print(f"  link: {dst} -> {item}")
+                linked += 1
+
+    # Otherwise, symlink any .gguf files or model subdirectories directly into ~/.strata/models/
+    if not structured:
+        if src.is_file() and src.suffix.lower() == ".gguf":
+            dst = STRATA_HOME / "models" / src.name
+            if not (dst.exists() or dst.is_symlink()):
+                dst.symlink_to(src)
+                print(f"  link: {dst} -> {src}")
+                linked += 1
+        elif src.is_dir():
+            for item in sorted(src.iterdir()):
+                if item.is_file() and item.suffix.lower() == ".gguf":
+                    dst = STRATA_HOME / "models" / item.name
+                elif item.is_dir() and any(item.glob("*.gguf")):
+                    dst = STRATA_HOME / "models" / item.name
+                elif item.is_dir() and (item / "dense.bin").exists():
+                    dst = STRATA_HOME / "packs" / item.name
+                else:
+                    continue
+                if dst.exists() or dst.is_symlink():
+                    print(f"  skip (exists): {dst}")
+                    continue
+                dst.symlink_to(item)
+                print(f"  link: {dst} -> {item}")
+                linked += 1
+
+    print(f"Imported {linked} item(s) into {STRATA_HOME}.")
+    return 0
+
+
+def _sanitize_profile(data: dict, name: str, *, rewrite_legacy: bool = False) -> dict:
+    out = dict(data)
+    # Convert legacy plaintext api_key to sha256 hash
+    raw_key = out.pop("api_key", None)
+    if raw_key and isinstance(raw_key, str) and raw_key.lower() not in ("none", "false"):
+        hashes = list(out.get("api_key_hashes") or [])
+        h = _hash_key(raw_key)
+        if h not in hashes:
+            hashes.append(h)
+        out["api_key_hashes"] = hashes
+    if rewrite_legacy:
+        exe = Path(str(out.get("exe", "strata"))).name
+        out["exe"] = f"$STRATA_HOME/bin/{exe}"
+        out["log"] = f"$STRATA_HOME/logs/{name}.engine.log"
+        out["cwd"] = "$STRATA_HOME/src/terminal"
+        out.pop("lib_dirs", None)
+    return out
+
+
+def cmd_import_config(args: argparse.Namespace) -> int:
+    src = Path(args.path).expanduser().resolve()
+    files = [src] if src.is_file() else sorted(src.glob("*.json"))
+    if not files:
+        print(f"ERROR: no JSON config found at {src}", file=sys.stderr)
+        return 1
+    for f in files:
+        if f.name.endswith(".tune.json"):
+            continue
+        name = args.name if (args.name and len(files) == 1) else f.stem
+        data = json.loads(f.read_text(encoding="utf-8-sig"))
+        data = _sanitize_profile(data, name)
+        dst = CONFIG_DIR / f"{name}.json"
+        _write_private_json(dst, data)
+        print(f"Imported profile '{name}' -> {dst}")
+    return 0
+
+
+def cmd_migrate_legacy(args: argparse.Namespace) -> int:
+    legacy_dir = Path.home() / ".local/state/strata/launch"
+    if not legacy_dir.is_dir():
+        print(f"No legacy launch directory found at {legacy_dir}")
+        return 0
+    count = 0
+    for f in sorted(legacy_dir.glob("*.json")):
+        if f.name.endswith(".tune.json"):
+            continue
+        name = f.stem
+        data = json.loads(f.read_text(encoding="utf-8-sig"))
+        data = _sanitize_profile(data, name, rewrite_legacy=True)
+        dst = CONFIG_DIR / f"{name}.json"
+        _write_private_json(dst, data)
+        print(f"Migrated '{name}' -> {dst}")
+        count += 1
+    for legacy_data in (Path.home() / "Strata-data", Path.home() / "Strata"):
+        if legacy_data.is_dir():
+            print(f"Linking legacy data from {legacy_data} ...")
+            cmd_import_models(argparse.Namespace(source=str(legacy_data)))
+    print(f"Migrated {count} profile(s) into {CONFIG_DIR}.")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    src = (STRATA_HOME / "src").resolve()
+    active = _active_profiles()
+    print(f"[strata-ctl] Pulling {src} ...")
+    subprocess.run(["git", "-C", str(src), "pull", "--ff-only"], check=True)
+    install_cmd = [str(src / "deploy/install.sh"), "--home", str(STRATA_HOME)]
+    if args.skip_build:
+        install_cmd.append("--skip-build")
+    if args.docker:
+        install_cmd += ["--docker", args.docker]
+    if args.cuda_arch:
+        install_cmd += ["--cuda-arch", args.cuda_arch]
+    subprocess.run(install_cmd, check=True)
+    for prof in active:
+        print(f"[strata-ctl] Restarting active profile '{prof}' ...")
+        _systemctl("restart", f"strata@{prof}.service")
+    return 0
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    active = set(_active_profiles())
+    if not CONFIG_DIR.is_dir():
+        print("(no profiles)")
+        return 0
+    for f in sorted(CONFIG_DIR.glob("*.json")):
+        if f.name == "settings.json":
+            continue
+        mark = "* active" if f.stem in active else "  stopped"
+        print(f"  {f.stem:32s} {mark}")
+    return 0
+
+
+def cmd_service(action: str, args: argparse.Namespace) -> int:
+    if action == "logs":
+        cmd = ["journalctl", "--user", "-u", f"strata@{args.profile}.service", "-n", str(args.lines)]
+        if args.follow:
+            cmd.append("-f")
+        return subprocess.run(cmd, check=False).returncode
+    if action == "status" and not args.profile:
+        active = _active_profiles()
+        if not active:
+            print("No active strata@*.service instances.")
+            return 0
+        for p in active:
+            _systemctl("status", "--no-pager", f"strata@{p}.service", check=False)
+        return 0
+    unit = f"strata@{args.profile}.service"
+    return _systemctl(action, unit, check=False).returncode
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="strata-ctl", description="Manage self-contained ~/.strata Linux deployments")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_kg = sub.add_parser("keygen", help="Generate API key and store only its sha256 hash")
+    p_kg.add_argument("--profile", help="Store in <profile>.json instead of global settings.json")
+    p_kg.add_argument("--replace", action="store_true", help="Replace existing hashes instead of appending")
+    p_kg.set_defaults(fn=cmd_keygen)
+
+    p_im = sub.add_parser("import-models", help="Symlink existing GGUFs/packs/MTP into ~/.strata")
+    p_im.add_argument("source", help="Directory or GGUF file to import")
+    p_im.set_defaults(fn=cmd_import_models)
+
+    p_ic = sub.add_parser("import-config", help="Import portable profile JSON(s) into ~/.strata/config")
+    p_ic.add_argument("path", help="Profile JSON file or directory of profiles")
+    p_ic.add_argument("--name", help="Override profile name (single file only)")
+    p_ic.set_defaults(fn=cmd_import_config)
+
+    p_ml = sub.add_parser("migrate-legacy", help="Migrate ~/.local/state/strata/launch profiles into ~/.strata")
+    p_ml.set_defaults(fn=cmd_migrate_legacy)
+
+    p_up = sub.add_parser("update", help="git pull, rebuild binaries, refresh venv, restart active profiles")
+    p_up.add_argument("--skip-build", action="store_true")
+    p_up.add_argument("--docker", help="Build inside Docker image")
+    p_up.add_argument("--cuda-arch", help="CMake CUDA arch override")
+    p_up.set_defaults(fn=cmd_update)
+
+    sub.add_parser("list", help="List configured profiles").set_defaults(fn=cmd_list)
+
+    for act in ("start", "stop", "restart", "enable", "disable"):
+        p = sub.add_parser(act, help=f"systemctl --user {act} strata@<profile>")
+        p.add_argument("profile")
+        p.set_defaults(fn=lambda a, _act=act: cmd_service(_act, a))
+
+    p_st = sub.add_parser("status", help="Show status of a profile (or all active)")
+    p_st.add_argument("profile", nargs="?")
+    p_st.set_defaults(fn=lambda a: cmd_service("status", a))
+
+    p_lg = sub.add_parser("logs", help="Show journald logs for a profile")
+    p_lg.add_argument("profile")
+    p_lg.add_argument("-f", "--follow", action="store_true")
+    p_lg.add_argument("-n", "--lines", type=int, default=80)
+    p_lg.set_defaults(fn=lambda a: cmd_service("logs", a))
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
