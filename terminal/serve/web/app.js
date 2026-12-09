@@ -142,28 +142,35 @@ function renderEmptyChat() {
   $("chat-empty-sub").textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
 }
 let _loadPollTimer = null;
-function renderLoadBanner(h) {
-  const bar = $("load-banner"), txt = $("load-text"), pct = $("load-pct"), fill = $("load-fill");
-  if (!bar || !txt || !pct || !fill) return;
+function applyLoadingProgress(h) {
   const ld = h && h.loading;
-  if (!ld || ld.state === "ready" || ld.state === "unloaded") {
-    bar.hidden = true;
-    bar.dataset.state = ld ? ld.state : "ready";
-    return;
-  }
-  bar.hidden = false;
-  bar.dataset.state = ld.state;
-  const prof = ld.profile ? `${ld.profile}: ` : "";
-  if (ld.state === "error") {
-    txt.textContent = `${prof}${ld.stage}${ld.error ? " — " + ld.error : ""}`;
-    pct.textContent = "Error";
-    fill.style.width = "100%";
-  } else {
+  if (!ld) return;
+  const pill = $("pill"), pillText = $("pill-text");
+  if (ld.state === "loading") {
     const p = Math.max(0, Math.min(100, Number(ld.percent) || 0));
-    const el = ld.elapsed_s ? ` (${ld.elapsed_s}s)` : "";
-    txt.textContent = `Loading ${prof}${ld.stage}${el}`;
-    pct.textContent = `${p}%`;
-    fill.style.width = `${p}%`;
+    if (pill && pillText) {
+      pill.dataset.state = "busy";
+      pillText.textContent = `Loading ${p}%`;
+    }
+    const prog = $("state-progress");
+    if (prog) {
+      prog.dataset.tone = "info";
+      $("state-label").textContent = "Loading";
+      $("state-detail").textContent = `${ld.stage} · ${p}%${ld.elapsed_s ? ` (${ld.elapsed_s}s)` : ""}`;
+      $("state-bar").style.width = `${p}%`;
+    }
+  } else if (ld.state === "error") {
+    if (pill && pillText) {
+      pill.dataset.state = "error";
+      pillText.textContent = "Load failed";
+    }
+    const prog = $("state-progress");
+    if (prog) {
+      prog.dataset.tone = "danger";
+      $("state-label").textContent = "Load failed";
+      $("state-detail").textContent = ld.error ? `${ld.stage} — ${ld.error}` : ld.stage;
+      $("state-bar").style.width = "100%";
+    }
   }
 }
 function scheduleLoadPoll() {
@@ -175,7 +182,7 @@ function scheduleLoadPoll() {
       if (hr.ok) {
         const h = await hr.json();
         health = h;
-        renderLoadBanner(h);
+        applyLoadingProgress(h);
         if (h && h.loading && h.loading.state === "loading") {
           scheduleLoadPoll();
         } else if (h && h.loaded) {
@@ -196,7 +203,7 @@ async function loadHealth() {
     health = await (await fetch("health")).json();
     // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
-    renderLoadBanner(health);
+    applyLoadingProgress(health);
     if (health && health.loading && health.loading.state === "loading") scheduleLoadPoll();
     renderEmptyChat();
     syncThinkingUI();
@@ -403,7 +410,7 @@ async function switchToProfile(target) {
         const hr = await fetch("health");
         if (hr.ok) {
           const h = await hr.json();
-          renderLoadBanner(h);
+          applyLoadingProgress(h);
           if (h && h.loaded) {
             health = h;
             renderEmptyChat();
@@ -823,11 +830,22 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     b.classList.toggle("on", lit);
   }
   const prog = $("state-progress");
+  const ld = health && health.loading;
   let label = "Waiting for a request", detail = "", pct = 0;
-  if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
+  if (ld && ld.state === "error") {
+    label = "Load failed";
+    prog.dataset.tone = "danger";
+    pct = 100;
+    detail = ld.error ? `${ld.stage} — ${ld.error}` : ld.stage;
+  } else if ((ld && ld.state === "loading") || modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
     label = "Loading";
-    delete prog.dataset.tone;
-    detail = "The model is loading.";
+    prog.dataset.tone = "info";
+    if (ld && ld.state === "loading") {
+      pct = Math.max(0, Math.min(100, Number(ld.percent) || 0));
+      detail = `${ld.stage} · ${pct}%${ld.elapsed_s ? ` (${ld.elapsed_s}s)` : ""}`;
+    } else {
+      detail = "The model is loading.";
+    }
   } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
     label = live.state === "unloaded" ? "Loading" : "Generating image";
     delete prog.dataset.tone;
