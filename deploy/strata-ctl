@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import secrets
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 STRATA_HOME = Path(os.environ.get("STRATA_HOME") or Path.home() / ".strata").expanduser()
@@ -350,13 +352,155 @@ def _best_match(target: str, candidates: list[Path]) -> int:
     if not candidates:
         return -1
     toks = set(re.findall(r"[a-z0-9]+", target.lower()))
-    best_i, best_score = 0, -1
+    best_i, best_score = -1, 0
     for i, c in enumerate(candidates):
         ctoks = set(re.findall(r"[a-z0-9]+", c.name.lower()))
         score = len(toks & ctoks)
         if score > best_score:
             best_i, best_score = i, score
-    return best_i if best_score > 0 else 0
+    return best_i
+
+
+def _match_pack(model_path: Path, packs: list[Path]) -> int:
+    """Exact match via index.txt header (`... from <filename>`), fallback to token overlap."""
+    fname = model_path.name.lower()
+    for i, p in enumerate(packs):
+        idx = p / "index.txt"
+        if idx.is_file():
+            try:
+                first = idx.read_text(encoding="utf-8", errors="ignore").splitlines()[0].lower()
+                if fname in first:
+                    return i
+            except Exception:
+                pass
+    return _best_match(model_path.stem.replace("-noPLE", ""), packs)
+
+
+def _match_mtp(model_stem: str, mtps: list[Path]) -> int:
+    """Match MTP by model family (qwen4 vs qwen3.8/flash), preferring newest date/tag on ties."""
+    low = model_stem.lower()
+    is_q4 = "qwen4" in low
+    is_q38 = ("qwen3" in low) or ("flash" in low)
+    best_i = -1
+    best_key: tuple[int, int, str] = (0, -1, "")
+    toks = set(re.findall(r"[a-z0-9]+", low))
+    for i, m in enumerate(mtps):
+        ml = m.name.lower()
+        if is_q4 and "qwen4" not in ml:
+            continue
+        if is_q38 and ("qwen4" in ml):
+            continue
+        score = len(toks & set(re.findall(r"[a-z0-9]+", ml)))
+        if score <= 0:
+            continue
+        # Prefer higher numeric date suffix (e.g. 1207 > q4_0)
+        nums = [int(x) for x in re.findall(r"\b(\d{4,8})\b", ml)]
+        date_rank = max(nums) if nums else 0
+        key = (score, date_rank, ml)
+        if key > best_key:
+            best_key = key
+            best_i = i
+    return best_i
+
+
+HF_TOKEN_PATH = Path.home() / ".cache/huggingface/token"
+
+CURATED_HF_MODELS = [
+    ("Qwen4-35B-A3B-Gyro-M (11.4 GiB, 2.25 bpw experts, needs PLE)", "agentionai/Qwen4-35B-A3B-Gyro-GGUF", "Gyro-M"),
+    ("Qwen4-35B-A3B-Gyro-L (15.7 GiB, 3.29 bpw experts, needs PLE)", "agentionai/Qwen4-35B-A3B-Gyro-GGUF", "Gyro-L"),
+    ("Qwen4-35B-A3B-UD-Q8_K_XL (~41 GiB, includes Q8_0 PLE)", "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q8_K_XL"),
+]
+
+
+def _ensure_hf_token(prompt_if_present: bool = False) -> str:
+    existing = ""
+    if HF_TOKEN_PATH.is_file():
+        existing = HF_TOKEN_PATH.read_text(encoding="utf-8").strip()
+    if existing and not prompt_if_present:
+        print(f"  Using existing Hugging Face token from {HF_TOKEN_PATH}.")
+        return existing
+    if existing:
+        if not _ask_bool(f"HF token already saved at {HF_TOKEN_PATH}. Replace it?", False):
+            return existing
+    tok = getpass.getpass("Hugging Face token (leave blank to skip, recommended to avoid throttling): ").strip()
+    if tok:
+        HF_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        HF_TOKEN_PATH.write_text(tok + "\n", encoding="utf-8")
+        os.chmod(HF_TOKEN_PATH, 0o600)
+        print(f"  Saved HF token to {HF_TOKEN_PATH} (chmod 600).")
+        return tok
+    return existing
+
+
+def _hf_list_ggufs(repo_id: str, token: str) -> list[str]:
+    url = f"https://huggingface.co/api/models/{repo_id}"
+    req = urllib.request.Request(url, headers={"User-Agent": "strata-ctl/1.0"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    files = [
+        s["rfilename"] for s in data.get("siblings", [])
+        if isinstance(s, dict) and str(s.get("rfilename", "")).lower().endswith(".gguf")
+    ]
+    return sorted(files)
+
+
+def _download_hf_file(repo_id: str, rfilename: str, dest_dir: Path, token: str) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = dest_dir / Path(rfilename).name
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{rfilename}"
+    cmd = ["curl", "-4", "-fL", "-C", "-", "--progress-bar", "-o", str(out)]
+    if token:
+        cmd += ["-H", f"Authorization: Bearer {token}"]
+    cmd.append(url)
+    print(f"Downloading {rfilename} -> {out} ...")
+    subprocess.run(cmd, check=True)
+    return out
+
+
+def _wizard_download_model() -> bool:
+    token = _ensure_hf_token(prompt_if_present=False)
+    choices = [label for label, _, _ in CURATED_HF_MODELS] + ["Custom Hugging Face repo (org/repo)"]
+    ci = _ask_choice("Download model from Hugging Face", choices, 0)
+    if ci < len(CURATED_HF_MODELS):
+        _, repo_id, hint = CURATED_HF_MODELS[ci]
+    else:
+        repo_id = _ask("Hugging Face repo ID (e.g. agentionai/Qwen4-35B-A3B-Gyro-GGUF)", "")
+        if not repo_id:
+            return False
+        hint = ""
+    try:
+        files = _hf_list_ggufs(repo_id, token)
+    except Exception as e:
+        print(f"ERROR: failed to list files for {repo_id}: {e}", file=sys.stderr)
+        return False
+    if not files:
+        print(f"No .gguf files found in {repo_id}.")
+        return False
+    matched = [f for f in files if hint and hint.lower() in f.lower()]
+    if matched and _ask_bool(f"Download {len(matched)} matching file(s): {', '.join(Path(f).name for f in matched)}?", True):
+        selected = matched
+    else:
+        fi = _ask_choice(f"Select GGUF from {repo_id}", files, 0)
+        picked = files[fi]
+        # If picked is a split shard (00001-of-0000N), grab all shards in that set
+        m_shard = re.match(r"^(.+)-\d{5}-of-\d{5}\.gguf$", picked, re.IGNORECASE)
+        if m_shard:
+            prefix = m_shard.group(1)
+            selected = [f for f in files if f.startswith(prefix + "-") and f.lower().endswith(".gguf")]
+        else:
+            selected = [picked]
+    folder_name = repo_id.split("/")[-1]
+    dest_dir = STRATA_HOME / "models" / folder_name
+    for rf in selected:
+        _download_hf_file(repo_id, rf, dest_dir, token)
+    print(f"Downloaded {len(selected)} file(s) to {dest_dir}.")
+    return True
+
+
+def cmd_download(_args: argparse.Namespace) -> int:
+    return 0 if _wizard_download_model() else 1
 
 
 def _ask(prompt: str, default: str = "") -> str:
@@ -417,43 +561,58 @@ def _wizard_add_profile(cfg: dict, gpus: list[tuple[int, str, int]], spill_gib: 
     model_path = models[mi]
     model_stem = model_path.stem.replace("-noPLE", "")
 
-    pack_path: Path | None = None
-    if packs:
-        pi = _ask_choice(
-            "Select pack directory",
-            [p.name for p in packs],
-            _best_match(model_stem, packs),
-            allow_none=True,
-        )
-        if pi >= 0:
-            pack_path = packs[pi]
+    # Auto-match pack (exact via index.txt), PLE (only if -noPLE), MTP (by family + newest), and binary
+    auto_pi = _match_pack(model_path, packs)
+    pack_path: Path | None = packs[auto_pi] if auto_pi >= 0 else None
 
-    ple_path: Path | None = None
     ple_candidates = list(ples) + [m for m in models if m != model_path and "nople" not in m.name.lower()]
-    if ple_candidates and ("nople" in model_path.name.lower() or "qwen4" in model_stem.lower()):
-        pli = _ask_choice(
-            "Select PLE GGUF (dedicated PLE file or full Qwen4 GGUF)",
-            [f"{p.parent.name}/{p.name}" for p in ple_candidates],
-            _best_match(model_stem, ple_candidates),
-            allow_none=True,
-        )
-        if pli >= 0:
-            ple_path = ple_candidates[pli]
+    needs_ple = "nople" in model_path.name.lower()
+    ple_path: Path | None = None
+    if needs_ple and ple_candidates:
+        auto_pli = _best_match(model_stem, ple_candidates)
+        if auto_pli < 0:
+            auto_pli = 0
+        ple_path = ple_candidates[auto_pli]
 
-    mtp_path: Path | None = None
-    if mtps:
-        mti = _ask_choice(
-            "Select MTP draft model",
-            [m.name for m in mtps],
-            _best_match(model_stem, mtps),
-            allow_none=True,
-        )
-        if mti >= 0:
-            mtp_path = mtps[mti]
+    auto_mti = _match_mtp(model_stem, mtps)
+    mtp_path: Path | None = mtps[auto_mti] if auto_mti >= 0 else None
 
     is_qwen4 = "qwen4" in model_stem.lower()
-    default_bin = "strata-q4lite" if (is_qwen4 and (STRATA_HOME / "bin/strata-q4lite").is_file()) else "strata"
-    exe_name = _ask("Engine binary (strata / strata-q4lite)", default_bin)
+    exe_name = "strata-q4lite" if (is_qwen4 and (STRATA_HOME / "bin/strata-q4lite").is_file()) else "strata"
+
+    print("\nAuto-matched components:")
+    print(f"  Pack:   {pack_path.name if pack_path else '(none)'}")
+    if needs_ple or ple_path:
+        print(f"  PLE:    {f'{ple_path.parent.name}/{ple_path.name}' if ple_path else '(none)'}")
+    print(f"  MTP:    {mtp_path.name if mtp_path else '(none)'}")
+    print(f"  Binary: {exe_name}")
+
+    if not _ask_bool("Use these auto-matched components?", True):
+        if packs:
+            pi = _ask_choice(
+                "Select pack directory",
+                [p.name for p in packs],
+                auto_pi if auto_pi >= 0 else 0,
+                allow_none=True,
+            )
+            pack_path = packs[pi] if pi >= 0 else None
+        if ple_candidates and (needs_ple or is_qwen4):
+            pli = _ask_choice(
+                "Select PLE GGUF (dedicated PLE file or full Qwen4 GGUF)",
+                [f"{p.parent.name}/{p.name}" for p in ple_candidates],
+                _best_match(model_stem, ple_candidates),
+                allow_none=True,
+            )
+            ple_path = ple_candidates[pli] if pli >= 0 else None
+        if mtps:
+            mti = _ask_choice(
+                "Select MTP draft model",
+                [m.name for m in mtps],
+                auto_mti if auto_mti >= 0 else 0,
+                allow_none=True,
+            )
+            mtp_path = mtps[mti] if mti >= 0 else None
+        exe_name = _ask("Engine binary (strata / strata-q4lite)", exe_name)
 
     ctx_raw = _ask("Max context length (e.g. 64k, 128k, 256k, 1m)", "128k")
     max_ctx = _parse_ctx(ctx_raw)
@@ -558,6 +717,10 @@ def cmd_setup(_args: argparse.Namespace) -> int:
     spill_gib = int(_ask("Persistent disk conversation cache size in GiB under ~/.strata/cache (0 = off)", "256"))
     ram_cache_mib = int(_ask("RAM conversation cache budget in MiB (0 = disk-only spill)", "4096"))
 
+    existing_models, _ = _scan_models()
+    if _ask_bool("Download a model from Hugging Face?", not bool(existing_models)):
+        _wizard_download_model()
+
     while _ask_bool("Add / configure a model profile now?", not bool(cfg.get("profiles"))):
         if _wizard_add_profile(cfg, gpus, spill_gib, ram_cache_mib) is None:
             break
@@ -616,6 +779,7 @@ def main() -> int:
 
     sub.add_parser("setup", help="Interactive setup wizard for defaults, API key, cache, and model profiles").set_defaults(fn=cmd_setup)
     sub.add_parser("add-profile", help="Interactively add or update a model profile in ~/.strata/config.json").set_defaults(fn=cmd_add_profile)
+    sub.add_parser("download", help="Download a GGUF model from Hugging Face into ~/.strata/models (with HF token)").set_defaults(fn=cmd_download)
 
     p_kg = sub.add_parser("keygen", help="Generate API key and store only its sha256 hash in config.json")
     p_kg.add_argument("--replace", action="store_true", help="Replace existing hashes instead of appending")
