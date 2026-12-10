@@ -104,7 +104,8 @@ Every expert that moves from RAM to VRAM eliminates PCIe/CPU latency on every hi
 - **Software prefetching:** For MoE expert rows streaming from RAM, prefetch 2–4 rows ahead (`_mm_prefetch`) and align hot weight blocks to 64-byte cache lines.
 
 ### 4.3 Mandatory Verification Checklist (Before Keeping Any Optimization)
-1. **Parity test:** Bit-exact (or KL < `1e-3`) against the reference FP32/CPU kernel (`tqp_cpu_test`, `iq_parity`, `--spec-check`).
-2. **Cold multi-chunk prefill (>4K tokens) + needle recall:** Catches KV indexing, RoPE, and chunk-boundary bugs that short 50-token prompts miss.
-3. **256-token decode in target languages (EN + IT):** Verify decode tok/s, draft acceptance rate, and natural output quality.
-4. **Zero engine errors:** Check `~/.strata/logs/<profile>.engine.log` for zero `non-finite`, `NaN`, or CUDA errors, plus verify peak VRAM (`nvidia-smi`) and RAM RSS (`ps`).
+1. **Never hardcode derived strides, byte sizes, or geometry constants:** Always query the single source of truth (e.g. `mla_cache_bytes(1, kv_q8)` instead of `576 * 2`; tensor shapes from the GGUF/pack header instead of magic constants). Hardcoded FP16 row sizes break `--kv q8` (`ConvCache` `HIP error 1`), hardcoded layer counts break MTP blocks, and hardcoded VRAM reserves break 8 GB cards.
+2. **Parity test:** Bit-exact (or KL < `1e-3`) against the reference FP32/CPU kernel (`tqp_cpu_test`, `iq_parity`, `--spec-check`).
+3. **Cold multi-chunk prefill (>4K tokens) + needle recall:** Catches KV indexing, RoPE, and chunk-boundary bugs that short 50-token prompts miss.
+4. **256-token decode in target languages (EN + IT):** Verify decode tok/s, draft acceptance rate, and natural output quality.
+5. **Zero engine errors:** Check `~/.strata/logs/<profile>.engine.log` for zero `non-finite`, `NaN`, or CUDA errors, plus verify peak VRAM (`nvidia-smi`) and RAM RSS (`ps`).
