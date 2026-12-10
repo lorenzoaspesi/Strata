@@ -9,7 +9,7 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 STRATA_HOME="${STRATA_HOME:-$HOME/.strata}"
 CUDA_ARCH="${STRATA_CUDA_ARCH:-}"
 DOCKER_IMAGE="${STRATA_DOCKER_IMAGE:-}"
-TARGETS="${STRATA_TARGETS:-strata,strata-q4lite,strata-inkling}"
+TARGETS="${STRATA_TARGETS:-strata,strata-q4lite,strata-inkling,strata-hy4}"
 SKIP_BUILD=0
 
 usage() {
@@ -154,6 +154,7 @@ run_cmake_build() {
                 cmake -S /src/engine -B /build/$bdir -G Ninja \
                     -DCMAKE_BUILD_TYPE=Release \
                     -DSTRATA_ENABLE_CUDA=ON \
+                    -DSTRATA_BUILD_HY4=ON \
                     -DSTRATA_EXPERIMENTAL_SM60=$sm60_flag \
                     -DSTRATA_NATIVE_EXPERTS=ON \
                     -DSTRATA_PORTABLE=ON \
@@ -168,6 +169,7 @@ run_cmake_build() {
         "$cmake_bin" -S "$REPO_DIR/engine" -B "$STRATA_HOME/build/$bdir" "${gen_flags[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DSTRATA_ENABLE_CUDA=ON \
+            -DSTRATA_BUILD_HY4=ON \
             -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" \
             -DSTRATA_EXPERIMENTAL_SM60="$sm60_flag" \
             -DSTRATA_NATIVE_EXPERTS=ON \
@@ -195,6 +197,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
             strata)         run_cmake_build "default" ""        "strata"         "strata"         "$ARCH" ;;
             strata-q4lite)  run_cmake_build "q4lite"  "q4_lite" "strata"         "strata-q4lite"  "$ARCH" ;;
             strata-inkling) run_cmake_build "default" ""        "strata-inkling" "strata-inkling" "$ARCH" ;;
+            strata-hy4)     run_cmake_build "default" ""        "strata-hy4"     "strata-hy4"     "$ARCH" ;;
             *) echo "[strata-install] WARNING: unknown target '$t' (skipped)" >&2 ;;
         esac
     done
