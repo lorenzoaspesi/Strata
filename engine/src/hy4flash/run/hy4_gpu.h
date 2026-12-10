@@ -123,8 +123,21 @@ namespace hy4 {
 // ---- packed fp16 pairs carried as uint32 (low half = element 0)
 __device__ __forceinline__ uint32_t h2_bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 __device__ __forceinline__ __half2 h2_from(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+// Pascal GP104/GP102/GP106 (sm_61) executes native f16x2 arithmetic at 1/64th FP32 rate.
+// Computing in FP32 and rounding to half2 is bit-identical and ~64x faster on sm_61.
+__device__ __forceinline__ uint32_t h2_sub(uint32_t a, uint32_t b) {
+    const float2 fa = __half22float2(h2_from(a)), fb = __half22float2(h2_from(b));
+    return h2_bits(__floats2half2_rn(fa.x - fb.x, fa.y - fb.y));
+}
+__device__ __forceinline__ uint32_t h2_mul(uint32_t a, uint32_t b) {
+    const float2 fa = __half22float2(h2_from(a)), fb = __half22float2(h2_from(b));
+    return h2_bits(__floats2half2_rn(fa.x * fb.x, fa.y * fb.y));
+}
+#else
 __device__ __forceinline__ uint32_t h2_sub(uint32_t a, uint32_t b) { return h2_bits(__hsub2(h2_from(a), h2_from(b))); }
 __device__ __forceinline__ uint32_t h2_mul(uint32_t a, uint32_t b) { return h2_bits(__hmul2(h2_from(a), h2_from(b))); }
+#endif
 __device__ __forceinline__ uint32_t h2_splat(float f) { return h2_bits(__float2half2_rn(f)); }
 // c + a.lo*b.lo + a.hi*b.hi, products and sum in fp32
 __device__ __forceinline__ float h2_dot_f32(uint32_t a, uint32_t b, float c) {
