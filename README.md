@@ -59,6 +59,7 @@ A Linux-only, compile-only, zero-`sudo` fork of [Niko1221/Strata](https://github
 
 - **Linux deployment & `strata-ctl` reference:** [deploy/README.md](deploy/README.md)
 - **Proxmox VE 9 + NVIDIA + unprivileged LXC guide:** [deploy/PROXMOX_LXC.md](deploy/PROXMOX_LXC.md)
+- **Engine & kernel optimization / profiling guide:** [docs/OPTIMIZATION_GUIDE.md](docs/OPTIMIZATION_GUIDE.md)
 - **Fork benchmarks (2× Quadro P4000, Italian quality, MTP):** [docs/bench-results/](docs/bench-results/)
 - **Upstream engine architecture & kernel notes:** `docs/` *(retained from upstream for reference; platform/installer docs for Windows, macOS, AMD, Intel Arc, and prebuilt installers do not apply to this fork).*
 
