@@ -1,5 +1,8 @@
 # Strata (Linux Hardened & Pascal Fork)
 
+> [!WARNING]
+> **Maintenance Notice:** This fork will be replaced in the future by a new inference engine built from scratch and may no longer be actively maintained.
+
 A Linux-only, compile-only, zero-`sudo` fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) tailored for self-hosted workstations and Proxmox LXC deployments — including **NVIDIA Pascal (`sm_61`)** GPUs (Quadro P4000, GTX 1070/1080) and **Qwen4 Gyro-M / Gyro-L** models.
 
 ---
@@ -60,6 +63,7 @@ A Linux-only, compile-only, zero-`sudo` fork of [Niko1221/Strata](https://github
 - **Linux deployment & `strata-ctl` reference:** [deploy/README.md](deploy/README.md)
 - **Proxmox VE 9 + NVIDIA + unprivileged LXC guide:** [deploy/PROXMOX_LXC.md](deploy/PROXMOX_LXC.md)
 - **Engine & kernel optimization / profiling guide:** [docs/OPTIMIZATION_GUIDE.md](docs/OPTIMIZATION_GUIDE.md)
+- **Complete CUDA & inference engine optimization handbook (ELI5):** [docs/CUDA_KERNEL_TRICKS_ELI5.md](docs/CUDA_KERNEL_TRICKS_ELI5.md)
 - **Fork benchmarks (2× Quadro P4000, Italian quality, MTP):** [docs/bench-results/](docs/bench-results/)
 - **Upstream engine architecture & kernel notes:** `docs/` *(retained from upstream for reference; platform/installer docs for Windows, macOS, AMD, Intel Arc, and prebuilt installers do not apply to this fork).*
 
