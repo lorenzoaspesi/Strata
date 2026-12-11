@@ -1,369 +1,335 @@
-# CUDA & Inference Engine Optimizations — Explained Like You're Five
+# The Complete CUDA & Inference Engine Optimization Handbook (ELI5)
 
-A practical, jargon-decoded handbook of the best GPU kernel, memory, and scheduling tricks extracted from **Betelgeuse** (`llama.cpp` + BasinKV + Inkling 2) and **Strata**. Designed as a carry-over blueprint when building a new inference engine from scratch—especially if you want it to fly on **both** older GPUs (like Pascal `sm_61` Quadro P4000s) and modern GPUs (`sm_80`+ Ampere/Ada/Blackwell).
+A jargon-decoded, model-agnostic encyclopedia of **every major GPU kernel, memory, math, and multi-GPU trick** distilled from:
+- **Strata** (`qsa_*`, `iq_kernels`, `dense_i8_tc`, `i8_expert`, `q4_sealkv`, `vhead_bitplane`, `q4_gdn`, `q4_moe`, `q4_tree`, `hy4_gpu`, `inkling2`, `hybrid_doorbell`, `peer_experts`)
+- **Betelgeuse** (`tools/inkling2`, `tools/qsa-host` BasinKV, `mmq-few`, `mmvq` sparse MoE, LRU CUDA graph cache)
+- **`llama.cpp` (`ggml-cuda`)** (`fattn-vec`/`fattn-tile`, `vecdotq`, `norm`, `rope`, `softmax`, `topk-moe`, `gated_delta_net`, `ssm-scan`, `allreduce`)
 
----
-
-## 0. The 60-Second Mental Model of a GPU (ELI5)
-
-Before any trick makes sense, picture a GPU as a **giant factory**:
-
-- **Threads & Warps (Teams of 32):** Workers never work alone. They are chained together in teams of **32 workers** called a **warp**. All 32 workers in a warp do the exact same step at the exact same time. If only 16 workers have work to do, the other 16 stand around doing nothing—you just wasted half your factory.
-- **SMs (Factory Rooms):** A Quadro P4000 has **14 rooms** (SMs). Each room can hold several teams (warps) at once. If one team is waiting for parts from the warehouse, another team in the same room works while they wait. Having lots of teams fit in a room is called **occupancy**.
-- **Registers (Each Worker's Hands):** Instant speed, tiny capacity.
-- **Shared Memory / SMEM (The Room's Whiteboard):** Very fast, shared by a group of teams (a **block / CTA**), but limited in size. If each team hogs too much whiteboard space, fewer teams fit in the room.
-- **L2 Cache (The Hallway Shelf — 2 MB on P4000):** Shared across the whole GPU. Fast, small. If you dump huge piles of junk onto the hallway shelf, you knock off the tools everyone actually needed!
-- **VRAM (The Main Warehouse — 8 GB per P4000):** Big, much slower than registers. **LLM token generation (decode) is almost always waiting for parts to arrive from VRAM**, not waiting on math.
-- **Host RAM + PCIe (The Truck Road Outside):** Huge (64 GB), but the road into the GPU is narrow (~10–12 GB/s on PCIe 3.0).
-- **The Pascal (`sm_61`) Secret Rule:**
-  - On Pascal GPUs (GTX 10-series, Quadro P4000), the **FP16 (`half2`) math unit runs at 1/64th speed**—it's basically decorative. Never do `half2` multiply-add math on `sm_61`.
-  - Meanwhile, **FP32 (`float`)** and **4-way 8-bit integer dot product (`__dp4a`)** run at **full speed**! (`__dp4a` multiplies 4 pairs of 8-bit integers and adds them all into a 32-bit integer in **one single clock tick**.)
-
-Keep that factory picture in your head—every optimization below is just a clever way to stop workers from waiting, stop hogging the whiteboard, or stop trashing the hallway shelf.
+Designed to carry straight into a **brand-new inference engine built from scratch**—targeting **both** older GPUs (like Pascal `sm_61` Quadro P4000s) and modern GPUs (`sm_80`+ Ampere/Ada/Hopper/Blackwell).
 
 ---
 
-## Part 1 — CUDA Kernel & Memory Tricks to Carry Into a New Engine
+## Chapter 0 — The 60-Second Mental Model of a GPU (ELI5)
 
-### 1. The 3-Instruction FP4 → `int8×4` Unpack (`e2m1_i8x4`)
+Picture a GPU as a **giant factory**:
 
-**ELI5:**
-Imagine weights are stored in a super-tiny 4-bit code (`E2M1` FP4, which only has 16 possible numbers: `±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6`).
-The normal way to read them is to look them up in a table on the whiteboard (shared memory), turn them into `half2` floats, and multiply. On Pascal (`sm_61`), `half2` math is 64× slower—so your workers crawl.
+- **Warps (Teams of 32):** Workers are chained in teams of **32** called a **warp**. All 32 do the exact same instruction at the exact same tick. If only 8 have work, 24 stand idle.
+- **SMs (Factory Rooms):** A Quadro P4000 has **14 rooms** (SMs). Each room holds several teams at once so while Team A waits for parts from the warehouse, Team B works. How many teams fit per room is **occupancy**.
+- **Registers (Each Worker's Hands):** Instant speed, tiny space.
+- **Shared Memory / SMEM (The Room's Whiteboard):** Very fast, shared inside one **block (CTA)**, capped at **48 KiB on Pascal `sm_61`** (vs 99–228 KiB on `sm_80`+). Hogging whiteboard space kicks other teams out of the room.
+- **L2 Cache (The Hallway Shelf — 2 MB on P4000):** Shared by all rooms. Dumping giant streams of one-time weights onto the shelf knocks off the activations and KV cache everyone else needed.
+- **VRAM (The Main Warehouse — 8 GB per P4000):** Big, much slower than hands. **LLM decode (1 token at a time) is almost always waiting on VRAM bandwidth**, not math.
+- **Host RAM + PCIe (The Truck Road Outside):** Huge (64 GB), narrow road (~10–12 GB/s on PCIe 3.0).
 
-Instead, notice that if you multiply every E2M1 value by 2, they become **exact small whole numbers**: `0, 1, 2, 3, 4, 6, 8, 12` (and their negatives)!
-NVIDIA GPUs have a built-in byte-shuffling instruction (`prmt.b32`) that acts like a **1-cycle 16-entry mini lookup table inside the worker's own hands**. You run it twice (once for positive numbers, once for negative numbers) and subtract the two results (`__vsub4`). In **3 integer instructions**, 4 tiny FP4 weights become 4 signed `int8` numbers ready for `__dp4a`!
+### The 5 Golden Pascal (`sm_61`) Gotchas
+If you want your new engine to fly on `sm_61` (GTX 10-series / Quadro P4000) AND modern GPUs:
+1. **`half2` (`__hadd2`/`__hsub2`/`__hmul2`/`__hfma2`) runs at 1/64th speed on `sm_61`!** Never do FP16 ALU math on `__CUDA_ARCH__ == 610`. Convert `half2 ↔ float2`, compute in FP32, or use **`__dp4a`** (4-way `int8` dot product, which runs at **full speed** on `sm_61`!). *(Note: `sm_60` P100 and `sm_70` V100 are the exact opposite: fast FP16, no `dp4a`.)*
+2. **Strict 4-byte alignment for 32-bit loads:** Many GGUF blocks (`Q4_0`=18 B, `Q5_0`=22 B, `Q8_0`=34 B, `Q6_K`=210 B) are only **2-byte aligned**. Casting them to `int*` crashes on NVIDIA! Use two 16-bit `__ldg` loads + shift-OR.
+3. **48 KiB SMEM hard ceiling:** Never assume 64–99 KiB opt-in SMEM without a smaller tile fallback for `sm_61`.
+4. **No `__nanosleep` (`sm_70+`), no `cp.async`/`mma.sync`/`redux.sync` (`sm_80+`), no DSMEM/PDL (`sm_90+`):** Guard spin-waits with plain volatile loops, `cp.async` with `float4` loads, and `redux.sync` with `__shfl_xor_sync`.
+5. **PCIe PHB P2P trap:** On multi-GPU motherboards without a shared PCIe switch or NVLink (PHB/SYS topology), `cudaDeviceEnablePeerAccess` can silently drop data or stall ~98 ms/copy. Always probe topology and fall back to pinned mapped host RAM!
 
-**Copy-paste pattern** (from Betelgeuse `ink2_native_lowbit.cuh`):
+---
+
+## Chapter 1 — Quantized Matmul, Bit-Packing & `dp4a` Tricks
+
+### 1.1 The 3-Instruction FP4 (`E2M1`) → `int8×4` Unpack (`e2m1_i8x4`)
+- **ELI5:** 4-bit FP4 (`E2M1`) only has 16 possible numbers (`±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6`). Multiply them by 2 and they become **exact small integers** (`0, 1, 2, 3, 4, 6, 8, 12`). NVIDIA's `prmt.b32` instruction is a 1-cycle mini lookup table inside the worker's hands. Run it once for positive values, once for negative values, and subtract (`__vsub4`) → 4 signed `int8`s ready for `__dp4a` in **3 integer ops**, zero FP16 ALU, zero SMEM!
 ```cpp
-// Input `v`: 4 packed E2M1 nibbles in the low 16 bits.
-// Output: 4 packed signed int8 values equal to (2 * E2M1), ready for __dp4a!
 __device__ __forceinline__ uint32_t e2m1_i8x4(uint32_t v) {
     uint32_t pos, neg;
-    // LUT bytes: 0, 1, 2, 3 (in 0x03020100) and 4, 6, 8, 12 (in 0x0c080604).
-    // Bit 3 of each nibble is the sign bit; prmt treats bit 3=1 as sign-extension of positive byte = 0!
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pos) : "r"(0x03020100u), "r"(0x0c080604u), "r"(v));
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(neg) : "r"(0x03020100u), "r"(0x0c080604u), "r"(v ^ 0x8888u));
-    return __vsub4(pos, neg);
+    return __vsub4(pos, neg); // values are 2*E2M1; divide final scale by 2.0f
 }
 ```
-- **Why carry this over:** Full-rate FP4/NVFP4 on **every** CUDA GPU from Pascal `sm_61` all the way to Blackwell, zero shared memory, zero FP16 ALU. (Remember to divide the final scale by `2.0f` because the values are `×2`.)
+- **Works on:** `sm_61`+ (full rate).
+
+### 1.2 `w4a8` `__vsub4` + `__dp4a` & 1-Multiply Signed 4-Bit Sign-Extension
+- **ELI5:** For unsigned 4-bit weights (`0..15` representing `-8..+7`), mask 4 nibbles and subtract 8 from all 4 bytes at once with `__vsub4(v & 0x0f0f0f0fu, 0x08080808u)`.
+- For **already-signed** 4-bit nibbles (`-8..+7` stored in low 4 bits of each byte), sign-extend all 4 bytes into signed `int8` in **1 integer multiply**: `v | ((v & 0x08080808u) * 0x1Eu)` (because `0x08 * 0x1E = 0xF0`, filling bits 4..7 with `1`s whenever the sign bit is set, with zero carry between bytes!).
+- **Works on:** `sm_61`+ (full rate).
+
+### 1.3 Register-Only 16-Entry LUT via 3× `__byte_perm` (`IQ4_NL` / `IQ4_XS` / `MXFP4` / `S4_K`)
+- **ELI5:** Non-linear 4-bit quants use a 16-entry lookup table. Putting that table in shared/constant memory causes bank conflicts and cache traffic. Instead, pack the 16 bytes into **4 registers** (`t[0..3]`). `__byte_perm(a, b, sel)` does an 8-entry lookup using bits `0..2` of each nibble. Do one lookup in the low half (`t[0], t[1]`), one in the high half (`t[2], t[3]`), and a third `__byte_perm` using bit 3 (`sel = 0x32103210u | ((q4 & 0x88888888u) >> 1)`) to pick low vs high!
+- **Works on:** `sm_61`+ (zero memory/LUT traffic, zero branches).
+
+### 1.4 1-Bit/2-Bit `PRMT` Expansion & Activation-Side 4×4 Byte Transpose
+- **ELI5:**
+  - **1-bit & 2-bit quants (`Q1_0`, `Q2_0`):** Don't shift and mask 16 times—feed 2-bit crumbs straight into `__byte_perm(0x020100FF, 0x020100FF, q)` to expand 8 weights in 4 `PRMT` ops.
+  - **Activation-side transpose (`s2_expert_grouped.cu`):** In 2-bit packed formats where 4 consecutive elements are spread across 4 bit-planes, transposing every weight row is expensive. Instead, **leave the weights untouched** and do a tiny 4×4 byte transpose on the `Q8_0` activations **once per chunk** (8 `__byte_perm` ops), amortized across every output row!
+- **Works on:** `sm_61`+.
+
+### 1.5 SIMD Zero-Point & Sum Folding via Dummy `__dp4a` + Borrow-Free SWAR Subtract
+- **ELI5:**
+  - Need to add up 4 signed `int8` activation bytes? Run `__dp4a(0x01010101, u, sum)` — **4 additions in 1 instruction!**
+  - Need to subtract a constant quant zero-point (`-4` for `Q3_K`, `-32` for `Q6_K`) from every weight before multiplying by activation `u`? Don't subtract it from the weights—just run `__dp4a(0xFCFCFCFC, u, acc)` (or `0xE0E0E0E0`)! Even better: for `Q4_0`, `Q8_1` already pre-stores `sum(u)` in `ds.y`, so subtract `8 * sum(u)` once per 32-element block.
+  - Need to subtract `32` from 4 packed bytes without `__vsub4`? Use borrow-free SWAR: `((((x | 0x80808080u) - 0x20202020u) ^ 0x80808080u))` (setting bit 7 absorbs any borrow between bytes).
+- **Works on:** `sm_61`+.
+
+### 1.6 Branchless K-Quant Scale Unpack & Parity-Bit Sign Unpack (`IQ2`/`IQ3`)
+- **ELI5:**
+  - **`Q4_K` / `Q5_K` scales:** Packing 8 6-bit scales into 12 bytes normally has an `if (j < 4)` branch. Replace it with a bitmask `hi = -(j >= 2)` and `(low & ~hi) | (high & hi)` so warps never diverge and `nvcc` hoists scale unpacking out of batched loops.
+  - **`IQ2`/`IQ3` parity signs:** 7 stored sign bits imply the 8th bit by even parity. Skip the 128-byte LUT and compute `s = v ^ ((__popc(v) & 1) << 7)` in 2 instructions. Then apply 4 sign bits to 4 unsigned magnitude bytes branchlessly via magic multiply (`b = ((n & 0xF) * 0x00204081u) & 0x01010101u; m = (b << 8) - b; signed = (mag ^ m) + b;`) or `__vcmpne4` + `__vsub4`.
+- **Works on:** `sm_61`+.
+
+### 1.7 Alignment-Aware Sub-Word Loads (`get_int_b2` / `i8_ld32`)
+- **ELI5:** `Q4_0` (18 B), `Q8_0` (34 B), and `Q6_K` (210 B) blocks start on 2-byte boundaries. A 32-bit `int` load crashes with misaligned address on NVIDIA. Load two `uint16_t`s via `__ldg` and combine (`lo | (hi << 16)`)—safe and still half as many loads as byte loads!
+- **Works on:** Required on `sm_61`+.
+
+### 1.8 Zero-SMEM `__ldg` GEMVs, Sub-Warp Layouts (`WL = 8/16`), Packed `Q8_0` Planes & Unbranched K-Loops
+- **ELI5:**
+  - **Zero-SMEM `__ldg`:** For `y = W * x`, don't waste whiteboard (SMEM) and `__syncthreads()` staging `x`—read `x` via `__ldg(const float4*)` so L1 broadcasts it to all warps with higher occupancy.
+  - **Sub-warp widths (`WL = 8` or `16`):** For narrow `K` (routers, gates, Gemma 4 PLE `K=256`), give 8 or 16 lanes per row instead of 32 so nobody sits idle, reducing with `__shfl_xor_sync(..., offset, WL)`.
+  - **Packed `Q8_0` planes (`q8_sm60`):** Separating 34 B `Q8_0` into aligned `int8_t* qs` + `half* dpl` arrays unlocks 16-byte `__ldg` loads (nearly **2× bandwidth** on Pascal!).
+  - **Interleaved multi-column `Q8_1` (`Q81Il`) + unbranched K-loop:** For `batch = 2..8`, interleave `Q8_1` columns so every load is a single `int4`, and split the K-loop into an unbranched full-blocks loop + tail so `ptxas` doesn't sink prefetched loads behind `if (k < K)` branches.
+- **Works on:** `sm_61`+.
+
+### 1.9 Pascal `sm_61` `dp4a` Prefill GEMMs, `0x4B400000` Fast I2F & Magic INT8→FP16
+- **ELI5:**
+  - **SMEM-staged `dp4a` tiles (`i8_expert.cuh`, `dense_dp4a_prefill`):** During prefill (`T >= 16`), don't decode quantized weights over and over for each token. Decode a tile of weights **once** into bank-padded SMEM (`s_W[128][20]`), keep FP32 scales in the 36 B `block_q8_1::ds` slot, combine pairs of scales with `__mul24`, and run `dp4a` at full Pascal speed!
+  - **Fast `int32 → float32` (`0x4B400000` trick):** For signed `int32` in `[-2^22, +2^22)`, adding `0x4B400000` (bit-casting to `float`) and subtracting `12582912.0f` converts `int32 → float32` in **1 fast FADD** instead of slow `I2F`.
+  - **Fast `int8 → FP16` (Volta+ only!):** `__byte_perm(x ^ 0x80808080u, 0x64646464u, 0x5140u)` + `__hsub2(..., 1152.0f)` builds two exact FP16s in 2 ops (use FP32 `0x4B400000` on `sm_61` instead!).
+- **Works on:** `dp4a` tiles + `0x4B400000` are 100% `sm_61` native; `i8x2_to_h2` is `sm_70`+.
+
+### 1.10 (`sm_80`+ Bonus) Unaligned 16B `cp.async.cg` Staging & 22-Bit Ozaki FP16 TC Split
+- **ELI5:** On Ampere+, 210-byte `Q6_K` or odd-sized superblocks can still use 16-byte hardware `cp.async.cg` by aligning the source down (`addr & ~15`), copying into SMEM with an **odd 16-byte stride** (zero bank conflicts), and adding `addr & 15` back on SMEM read. For FP32-accurate Tensor Cores, split `x = hi_f16 + lo_f16` after exact power-of-two `frexpf`/`ldexpf` prescaling (`2^14`) so `lo_f16` never underflows to subnormals—giving ~22-bit accuracy at FP16 TC speed.
 
 ---
 
-### 2. `w4a8` INT4-Weight × INT8-Activation `__dp4a` GEMV + Warp-Shuffle Packing
+## Chapter 2 — Attention, FlashAttention & Sparse Selection
 
-**ELI5:**
-For normal 4-bit integer weights (values `0..15` representing `-8..+7`), you don't want to convert each weight to `float` one by one.
-Instead:
-1. Mask out 4 nibbles at once (`v & 0x0f0f0f0fu`).
-2. Subtract `8` from all 4 bytes at once in one integer instruction: `__vsub4(nibbles, 0x08080808u)`.
-3. Feed them straight into `__dp4a(w_i8x4, act_i8x4, acc)`.
+### 2.1 Dynamic-Range-Shifted Online Softmax + `SOFTMAX_FTZ` + `0/0` Mask Guard
+- **ELI5:** Online softmax computes attention in 1 pass by rescaling a running sum as new maxes arrive. Three subtle bugs kill naive implementations:
+  1. Adding `FATTN_KQ_MAX_OFFSET = 3 * ln(2)` to `KQ_max` shifts `exp(KQ - KQ_max)` down by 8× so FP16 accumulators (`sm_70`+) don't overflow on long contexts.
+  2. Initializing `KQ_max = -FLT_MAX / 2` (NOT `-INFINITY`) prevents `-INF - (-INF) = NaN`, and flushing `diff < -20.0f` to `0.0f` skips useless `expf()` calls.
+  3. Explicitly guarding `rowsum == 0.0f ? 0.0f : val / rowsum` prevents `NaN` on fully masked queries (e.g. sliding-window edges).
+- **Works on:** `sm_61`+ (use FP32 accumulators on `sm_61`).
 
-And when you need to **pack** newly quantized 4-bit numbers back into bytes (e.g., for KV cache or draft activations), don't write them to shared memory and read them back—just have neighbor workers hand each other their 4-bit nibble directly across registers using `__shfl_xor_sync`!
+### 2.2 Pre-Folded Logit Softcapping (Gemma 2/3/4) & Zero-Cost Attention Sinks
+- **ELI5:**
+  - **Gemma softcapping (`cap * tanh(score / cap)`):** Never divide by `cap` inside the inner `O(N_kv)` loop! Multiply `Q` by `scale / cap` **once** when loading `Q`, so the inner loop is just `cap * tanhf(score)`.
+  - **Attention sinks:** A learned per-head sink token has a zero Value vector—don't put it in the KV cache! After the KV loop finishes, **only Split 0 (`blockIdx.y == 0`)** folds `sink[head]` into `(KQ_max, KQ_sum, VKQ)` in 3 lines of math. Zero inner-loop cost!
+- **Works on:** `sm_61`+.
 
-**Copy-paste pattern:**
-```cpp
-// Unpack 4 low nibbles (stored as unsigned 0..15 -> signed -8..+7) and dot with 4 int8 activations:
-uint32_t w_lo = __vsub4(packed & 0x0f0f0f0fu, 0x08080808u);
-uint32_t w_hi = __vsub4((packed >> 4) & 0x0f0f0f0fu, 0x08080808u);
-acc = __dp4a(w_lo, a_lo, acc);
-acc = __dp4a(w_hi, a_hi, acc);
-```
-- **Why carry this over:** This is the bread-and-butter inner loop of fast `sm_61` quantized linear layers (`Q4_0`, `Q4_K`, `IQ4`, draft models, Gemma 4 weights).
+### 2.3 On-the-Fly `Q8_1` Query Quant + Sub-Warp `dp4a` Quantized KV Decode
+- **ELI5:** During decode, reading `K` and `V` from VRAM is the bottleneck. Quantize `Q` to `Q8_1` **inside the attention kernel prologue** (using warp shuffles + reusing the `KQ` SMEM buffer), keep `Q` in registers, and dot it directly against `Q4_0`/`Q8_0` `K` using `__dp4a`—folding `Q4_0`'s `-8` zero-point via `Q8_1.sum` (`ds.y`). Cuts KV memory bandwidth 2×–4× with zero FP32 K-dequant!
+- **Works on:** `sm_61`+ (a superstar on Pascal!).
 
----
+### 2.4 Fused GQA (Read KV Once) + Z-Shaped SMEM `KQ` + Loop-Hoisted KV Format
+- **ELI5:** In GQA (Gemma 4, Qwen, Llama), 4–8 Query heads share the same K/V head. Put **all `NREP` Q heads in the same thread block** so K/V is read from VRAM **once** instead of 8×! Store the softmax `KQ` tile in a Z-shaped 3D SMEM layout (plus row padding) for conflict-free 128-bit reads/writes, and make KV format a **C++ template parameter** so `if (kv_fmt == Q4)` is never checked inside the inner loop.
+- **Works on:** `sm_61`+.
 
-### 3. Write-Through Streaming Stores (`__stwt`) + 2-CTA High-Priority Fetch Stream
+### 2.5 Wave-Aware Split-K, Round-Robin Causal Split-K, Mask-Scan `KV_max` & 64-Slot Ballot Skip
+- **ELI5:**
+  - **Wave-aware Split-K:** During decode, 8 KV heads won't fill 14 SMs. Query `cudaOccupancyMaxActiveBlocksPerMultiprocessor` and pick `n_splits` so total blocks fill full SM waves (>= 95% efficiency).
+  - **Round-robin Split-K (`mla_latent_attn.cu`):** For causal/windowed attention, don't give Split 0 the start and Split 3 the end (Split 3 will be empty for early tokens!). Deal 64-token chunks **round-robin** across splits so every split does equal work.
+  - **Mask-scan `KV_max` & 64-slot ballot skip:** Run a tiny pre-pass to find where trailing `-inf` mask starts (`KV_max`), or have Warp 0 test 64 slots in parallel with `__ballot_sync` and jump 64 invisible slots at once.
+- **Works on:** `sm_61`+.
 
-**ELI5:**
-When your model is too big for VRAM (like a 35B MoE or 31B Dense model on 8 GB cards), you have to stream missing layers/experts from Host RAM over PCIe into VRAM.
-Normally, when a GPU kernel copies bytes from RAM into VRAM (`dst[i] = src[i]`), the GPU puts those newly written bytes onto the **hallway shelf (L2 cache)**—knocking off the activations and KV cache that your math kernels are actively using right now!
-Even worse, if the copy kernel uses lots of blocks, it steals factory rooms (SMs) from the math kernels running at the same time.
+### 2.6 Select-Free Two-Cell Butterfly Reduce-Scatter (`qsa_pattn` & `warp_sum8`)
+- **ELI5:** Normally, summing 8 (or 12) independent scores across a 32-thread warp takes `8 × 5 = 40` shuffle instructions. Instead, **pre-permute** which heads each lane loads *once* at kernel start, then run a butterfly reduce-scatter where each lane only sends the half of its slots its partner needs: **`4 + 2 + 1 + 1 + 1 = 9` shuffles instead of 40** (4.4× fewer shuffles, bit-identical FP32 sums, zero conditional `hi ? a : b` selects!).
+- Pair with **4-dim/thread software-pipelined V-fold** (`ps_value_d4_kernel`: `__syncthreads_or` detects unmasked tiles and issues 4 cells of `uint32_t` V-loads ahead into registers to hide scattered gather latency).
+- **Works on:** `sm_61`+ (built specifically for SIMT/Pascal!).
 
-**The Trick:**
-1. Launch the copy kernel on a **high-priority CUDA stream** (`cudaDeviceGetStreamPriorityRange`) with only **2 blocks (CTAs)**—enough to saturate PCIe 3.0 (~12 GB/s), while leaving 12 of your 14 SMs free for math!
-2. Issue **4 `uint4` (16-byte) loads in flight** per loop step to hide PCIe latency.
-3. Write to VRAM using **`__stwt(dst + i, val)`** ("store write-through"), which tells the GPU: *"Drop this straight into the VRAM warehouse—do NOT clutter the L2 hallway shelf!"*
+### 2.7 Register-Resident 4-Pass Radix Top-K & Certified Two-Pass Interval Selection (`qsa_select.cu`)
+- **ELI5:**
+  - **Order-preserving float → `uint32_t` (`order_key`):** Flip sign bit for positives, flip all bits for negatives (`(b & 0x80000000u) ? ~b : (b | 0x80000000u)`). Now unsigned integer comparison/radix-sort/atomicMax equals exact IEEE-754 float order!
+  - **4-pass register radix top-k:** Keep keys in registers across all 4 byte passes, histogram in SMEM, and use a **256-thread parallel descending warp-scan** across the 256 bins (no serial thread-0 loop!).
+  - **Certified two-pass selection:** Run a fast low-precision pass, use IEEE-754 directed rounding (`__fsub_rd`, `__fadd_ru`) to compute exact `[lo, hi]` error intervals, and re-score **only** the tiny band of blocks straddling the top-K cutoff → bit-identical to full high-precision!
+- **Works on:** `sm_61`+ (just avoid `__match_any_sync`, which is `sm_70`+).
 
-**Copy-paste pattern** (from Betelgeuse `ink2_engine.cu:2702`):
-```cpp
-__global__ void k_fetch_streaming(const uint4* __restrict__ src,
-                                  uint4* __restrict__ dst, size_t n_vec4) {
-    const size_t stride = (size_t)gridDim.x * blockDim.x;
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    for (; i + 3 * stride < n_vec4; i += 4 * stride) {
-        const uint4 a = src[i], b = src[i + stride];
-        const uint4 c = src[i + 2 * stride], d = src[i + 3 * stride];
-        __stwt(dst + i, a);
-        __stwt(dst + i + stride, b);
-        __stwt(dst + i + 2 * stride, c);
-        __stwt(dst + i + 3 * stride, d);
-    }
-    for (; i < n_vec4; i += stride) __stwt(dst + i, src[i]);
-}
-```
-- **Why carry this over:** Works natively on `sm_61` (`st.global.wt.v4.u32`). Essential for any MoE expert cache or double-buffered layer streamer (like Gemma 4 26B/31B on 2× P4000).
+### 2.8 (`sm_80`+ Bonus) 3-Limb INT8 Tensor-Core Attention & Per-Warp Single-Stage `cp.async`
+- **ELI5:** Split FP32 queries into 3×8-bit limbs (signed hi, signed mid, unsigned lo) and run `s8×s8` + `u8×s8` INT8 Tensor Cores directly against INT8 KV (2× FP16 TC throughput, ~23-bit accuracy). Assign each warp its own 64-dim SMEM slice so `cp.async` only needs `__syncwarp()` (no `__syncthreads()`), shrinking SMEM from 45 KB to 25 KB.
 
 ---
 
-### 4. Zero-Shared-Memory `__ldg` GEMVs + Sub-Warp Layouts (`WL = 8` or `16`)
+## Chapter 3 — KV Cache Quantization, Rotation & Elastic Memory
 
-**ELI5:**
-In a matrix-vector multiply (`y = W * x`), every row of `W` is multiplied by the same input vector `x`.
-Beginners usually copy `x` onto the room's whiteboard (shared memory) first. That adds a `__syncthreads()` stop sign, burns whiteboard space, and reduces how many teams fit in each room.
-Instead:
-1. **Read `x` directly via `__ldg(const float4*)` (read-only texture/L1 cache).** Since all teams read the exact same tiny `x` vector, L1 broadcasts it to everyone at near-whiteboard speed with **zero shared memory and zero syncs**.
-2. **Match team width (`WL`) to the row width `K`:** If a projection is narrow (like a router, gate, or Gemma 4's `K=256` PLE projection), giving 32 workers to one row leaves half of them idle or doing tiny loads. Split the 32-worker warp into **2 sub-warps of 16** (`WL=16`) or **4 sub-warps of 8** (`WL=8`) and reduce only across `WL` lanes with `__shfl_xor_sync(..., offset, WL)`.
+### 3.1 Zero-SMEM Warp-Register FWHT-128/256 + Deterministic Q4_0 Signed-Scale Tie-Breaking
+- **ELI5:** Outliers ruin 4-bit KV quantization. A **Fast Walsh-Hadamard Transform (FWHT)** spreads any giant outlier evenly across all 128 or 256 dimensions—and because it's orthogonal (`H^T H = I`), rotating both `Q` and `K` leaves `Q·K` **mathematically identical**!
+  - Run FWHT-256 completely in warp registers (8 floats/lane: 5 `__shfl_xor_sync` stages + 3 local register butterfly stages, zero SMEM, zero `__syncthreads()`).
+  - **Subtle Q4_0 bug fix:** When finding `amax` to compute the signed scale `d = mval / -8.0f`, tie-break deterministically (`a > amax || (a == amax && v > mval)`), otherwise `+x` and `-x` ties can give different lanes opposite signs and corrupt half the block!
+- **Works on:** `sm_61`+.
 
-- **Why carry this over:** On a 14-SM P4000, higher occupancy from zero-SMEM kernels directly improves latency hiding, and `WL=8/16` prevents 50–75% warp waste on small/non-multiple-of-32 dimensions.
+### 3.2 3-Clip MSE-Optimal INT4 KV Quantizer in Warp Registers
+- **ELI5:** Even after rotation, clipping a single mild outlier slightly improves 4-bit accuracy. Before packing nibbles, test **3 clip ratios** (`1.0, 0.85, 0.70` of `absmax`) right inside warp registers, sum squared error `(x - x_hat)²` via `__shfl_xor_sync`, and store whichever clip had the lowest MSE. Negligible cost (runs once per new token), free long-context quality boost.
+- **Works on:** `sm_61`+.
 
----
+### 3.3 SealKV: Dual-Domain Online Softmax + Lloyd-Max 2-Bit/4-Bit Gaussian KV (`q4_sealkv_bw.cu`)
+- **ELI5:** After random-sign + FWHT-128 + subtracting a 16-token channel mean, KV residuals look like a clean bell curve (Gaussian)—so you can quantize them with optimal **Lloyd-Max** 2-bit or 4-bit centroids (4–8× compression!).
+- **The magic attention trick:** Keep recent/sink tokens in FP16 (unrotated) and older tokens sealed (rotated). Rotate `Q` **once** per warp, keep **two** accumulators (`acc_unrotated` and `acc_rotated`) sharing the same online-softmax `(m, l)`, and unrotate `acc_rotated` **ONCE at the very end** (`warp_fwht128(acc_rotated)`). Zero per-token inverse FWHT!
+- **Works on:** 100% `sm_61` native!
 
-### 5. Ballot-Guarded Half-Warp Bitonic Top-16 LM-Head Epilogue
+### 3.4 Phase-Aware CUDA VMM Prefill Reclamation + Elastic KV Pool Borrowing
+- **ELI5:** Prefill needs huge scratchpads; decode needs KV cache and MoE expert cache.
+  - Put prefill scratch (>8 MiB) in **CUDA Virtual Memory (`cuMemAddressReserve/Map`)**. Map proportionally to chunk size `T` (halving `T` automatically if tight—no OOM!), and **unmap to 0 bytes** at prefill→decode (`pf_unmap`) to hand physical VRAM straight to KV/expert pools.
+  - **Elastic KV (`q4_kv_elastic.cu`):** Reserve virtual addresses for full max context at 0 physical cost; map 2 MiB chunks as context grows, borrowing chunks from the MoE expert pool without changing the KV base pointer (so CUDA Graphs stay valid!).
+  - **Gotcha:** Always call `cuMemRelease` on any cached unmapped VMM chunks (`vmm_drain_cached`) *before* `cudaGraphInstantiate()`, or the CUDA runtime allocator thinks VRAM is full and OOMs!
+- **Works on:** `sm_61`+ (CUDA 10.2+ driver API).
 
-**ELI5:**
-At the end of every token, the LM Head multiplies your hidden vector by a **huge vocabulary** (248,000 words for Qwen4; **262,144 words** for Gemma 4).
-Normally:
-1. Kernel 1 computes 262,144 floats and writes **1 MB** of logits out to VRAM.
-2. Kernel 2 reads that **1 MB** back from VRAM just to find the top few tokens (greedy or top-k).
-
-**The Trick:**
-Don't write the 1 MB of logits to VRAM at all!
-Keep a running **Top-16 list inside 16 workers' registers** (each worker holds 1 `(logit, token_id)` packed into a `uint64_t` where the float is bit-flipped so unsigned integer comparison equals float comparison).
-As each tile of 16 new logits finishes, check if *anyone* in the 16 workers beat the current 16th-best score using a single `__ballot_sync` vote:
-- **99.9% of the time, nobody beats it → skip sorting completely!** (Cost: 1 clock cycle.)
-- **0.1% of the time, someone beats it → do a tiny 16-lane register-only bitonic merge** (`__shfl_xor_sync` width 16).
-At the end, each block writes just 16 candidates instead of 262,144!
-
-**Copy-paste pattern** (from Betelgeuse `mmq-few.cu:1577`):
-```cpp
-// best_k: this lane's element of the descending top-16 (lane 15 holds the 16th-best threshold).
-// new_k:  newly computed (ordered_float << 32 | token_id) for this lane.
-__device__ __forceinline__ void topk16_update(uint64_t& best_k, uint64_t new_k,
-                                              int lane16, uint32_t hw_mask) {
-    // Broadcast the 16th-best value (threshold) to all 16 lanes
-    uint32_t th_lo = __shfl_sync(hw_mask, (uint32_t)best_k, 15, 16);
-    uint32_t th_hi = __shfl_sync(hw_mask, (uint32_t)(best_k >> 32), 15, 16);
-    uint64_t thresh = (uint64_t(th_hi) << 32) | th_lo;
-
-    // Fast path: if NO lane beat the 16th-best score, do nothing!
-    if (__ballot_sync(hw_mask, new_k > thresh) & hw_mask) {
-        // Sort new_k ascending in 16 lanes, take max(best_k, new_asc), bitonic-merge descending.
-        uint64_t new_asc = bitonic_sort_16_asc(new_k, lane16, hw_mask);
-        uint64_t merged  = (best_k >= new_asc) ? best_k : new_asc;
-        best_k = bitonic_merge_16_desc(merged, lane16, hw_mask);
-    }
-}
-```
-- **Why carry this over:** 100% `sm_61`-compatible (pure warp shuffles + `__ballot_sync`). Huge win for Gemma 4's 262K vocab. (If a user requests `top_k > 16` or full `logprobs`, simply fall back to writing logits.)
+### 3.5 On-GPU Zero-Sync CLOCK Page Table & Host-Backed KV Patterns
+- **ELI5:**
+  - **100% on-GPU CLOCK cache (`kv_stream.cu`):** Deduplicate sorted page IDs, claim misses once via `atomicCAS(&pt[b], -1, -2)`, run a 1024-thread parallel CLOCK eviction scan in SMEM, and pull missed pages directly from pinned host RAM via `uint4` loads—zero CPU sync, CUDA-Graph safe!
+  - **Host-backed KV (`qsa-host-store.cu`):** For 256K–512K+ contexts, add an **admission threshold** (don't evict hot GPU blocks on a 1-token miss), track modified rows with a **64-bit dirty bitmask** for coalesced D2H writeback, and keep KV **GPU-resident during prefill** before flushing to host at the decode handoff.
+- **Works on:** `sm_61`+.
 
 ---
 
-### 6. Phase-Aware CUDA VMM Prefill Reclamation + Physical Chunk Cache
+## Chapter 4 — Norms, RoPE, Softmax & Elementwise Fusions
 
-**ELI5:**
-Processing a long prompt (**prefill**) needs huge temporary scratchpads (hundreds of MB to >1 GB) because it runs 512–4096 tokens at once.
-Generating one token at a time (**decode**) needs almost zero scratchpad—but it desperately wants every spare MB of VRAM for **KV cache** and **cached MoE experts**.
-If you allocate prefill scratch with normal `cudaMalloc`, that VRAM sits wasted during decode (or you have to `cudaFree`/`cudaMalloc` and fragment VRAM).
+### 4.1 Single-Pass Register-Cached `RMSNorm + Mul + Add` + `fastmodulo`
+- **ELI5:** Naive RMSNorm reads `x` from VRAM twice (pass 1: sum of squares; pass 2: normalize). For `ncols <= 16384`, load `float4 xs[vpt]` **once** into registers, block-reduce sum-of-squares, then scale, multiply weight, add residual, and store `float4`—never re-reading `x`! Replace `%` (slow 32-bit integer divide on GPU) with precomputed magic multiply-shift `fastmodulo`.
+- **Works on:** `sm_61`+.
 
-**The Trick (CUDA Virtual Memory Management — `cuMemAddressReserve` / `cuMemCreate` / `cuMemMap`):**
-1. Reserve a virtual address range for prefill scratch at startup (costs 0 real VRAM).
-2. At prefill start (`pf_map`), map only enough physical VRAM chunks for the current chunk size `T`. If VRAM is tight (`pf_fit`), automatically halve `T` (e.g. `2048 → 1024 → 512 → 256`) until it fits—no OOM crash!
-3. At the **prefill → decode boundary (`pf_unmap`)**, unmap prefill scratch to **0 bytes** and hand those physical VRAM chunks straight to the MoE expert cache or KV cache!
-4. **Gotcha fix (`vmm_drain_cached`):** If you keep unmapped VMM chunks in a fast reuse pool, **explicitly release (`cuMemRelease`) them before calling `cudaGraphInstantiate()`**—otherwise CUDA's internal graph allocator sees 0 free VRAM and crashes with OOM even though your pool is sitting idle.
+### 4.2 4-Op Fused `RMSNorm + Mul + RoPE + KV-Cache Scatter` (Huge for Gemma 3/4!)
+- **ELI5:** Models with QK-norm (Gemma 3/4, Qwen3) normally launch 4 tiny memory-bound kernels per layer: `RMSNorm → Mul(weight) → RoPE → Copy into KV cache`. Fuse all 4 into **1 kernel, 1 VRAM pass**!
+- **Partial-RoPE bonus:** When only the first `n_dims` of `head_dim` are rotated (Gemma 4 global layers, Qwen3.5, DeepSeek), unrotated tail threads `return` immediately in-place without touching memory.
+- **Works on:** `sm_61`+.
 
-- **Why carry this over:** Supported on `sm_61` (CUDA 10.2+ driver API). On 8 GB cards, reclaiming 400–800 MB of prefill scratch after prefill means extra MoE experts or layers fit in VRAM during decode.
+### 4.3 3-Tier Adaptive Softmax (Short / SMEM / Cooperative-Grid Huge Vocab)
+- **ELI5:** One softmax kernel can't be fast for all sizes:
+  1. **Tiny rows (`<= 8`):** 1 thread per row in registers—zero warp/block sync!
+  2. **Medium rows:** Cache `x*scale + mask` in SMEM so `x` is read once, not 3×.
+  3. **Huge single-row vocab (256K tokens):** Launch `nsm` persistent blocks via `cudaLaunchCooperativeKernel` + `grid.sync()`, holding `n_elem_per_thread` logits in registers across the max and sum barriers so the 1 MB vocab row is read from VRAM **only once** across all SMs!
+- **Works on:** `sm_61`+ (on Linux).
 
----
+### 4.4 Fused `Gate + Up + SwiGLU/GeGLU (+ Hadamard + Q8_1)` & One-Time `Q8_1` Reuse
+- **ELI5:** Never quantize the same input vector `x` to `Q8_1` three times for `Q`, `K`, `V` (or twice for `Gate`, `Up`)—quantize `x` **once** into scratch! And compute `Gate` and `Up` side-by-side in the same thread, apply `SiLU(gate) * up` (or `GeLU(gate) * up` for Gemma 4), optional FWHT-128, and `Q8_1` quantize in registers—skipping 2–3 full VRAM round-trips per layer.
+- **Works on:** `sm_61`+.
 
-### 7. VRAM-Guarded LRU CUDA Graph Cache with OOM Retry
-
-**ELI5:**
-CUDA Graphs replay a whole layer stack with 1 CPU call instead of 300 tiny kernel launches (huge decode speedup).
-The catch: each unique execution shape (different batch sizes, different speculative verify widths `T = 1..8`, different KV lengths) needs its own instantiated graph, and **each graph eats a few MB of hidden driver VRAM**. On an 8 GB GPU, caching too many graphs silently triggers `cudaErrorMemoryAllocation`.
-
-**The Trick:**
-Wrap `cudaGraphInstantiate` in a small guard:
-1. Before instantiating a new graph, check `cudaMemGetInfo`. While `free_vram < MIN_FREE_MIB` (e.g. 96–256 MiB) or `cached_graphs >= MAX_CACHED`, evict the **Least Recently Used (LRU)** graph.
-2. If `cudaGraphInstantiate` *still* returns `cudaErrorMemoryAllocation`, call `cudaStreamSynchronize`, evict the oldest graph, and retry once.
-3. Also, don't capture 10,000 nodes in one giant graph—chunking capture (e.g. per-layer or every ~512 nodes) keeps driver memory small.
-
-- **Why carry this over:** ~40 lines of C++, works on every GPU, prevents mysterious OOM crashes on 8 GB cards.
+### 4.5 Heterogeneous-CTA Super-Kernels (`k_ink_post_qkv_fused`)
+- **ELI5:** Have 4 tiny independent ops (e.g., Q-norm, K-conv+write, V-norm+write, R-clip) that each only need 8–24 blocks? Map `blockIdx.x` ranges `[0..23]`, `[24..31]`, `[32..39]`, `[40..63]` inside **one kernel launch**! Saves 3 launch overheads and lets all 4 run concurrently on the GPU.
+- **Works on:** `sm_61`+.
 
 ---
 
-### 8. In-Kernel Sparse-ID MoE Compaction (`__ballot_sync` + `__popc`)
+## Chapter 5 — Linear Attention, Gated Delta Net (GDN) & Mamba-2 (SSM)
 
-**ELI5:**
-In an MoE model with partial GPU residency (some experts live on GPU, some on CPU), you might have a routing table of 8 experts × 4 tokens = 32 slots, where half the slots are marked `-1` ("not on this GPU, skip it!").
-Normally you'd either:
-- Launch a kernel that wastes half its blocks doing nothing on `-1` entries, OR
-- Copy the routing table back to the CPU, compact it, and copy it back to the GPU (slow sync!).
+### 5.1 Transposed Sub-Warp Register-Resident State (Decode)
+- **ELI5:** Recurrent states (`S` matrix per head) are tiny enough to live in registers. Store `S` **transposed** so each column is contiguous in VRAM, split a 32-thread warp into 4 sub-warps of 8 lanes (`cols_per_warp = 4`), load `S` into registers **once**, do the `S^T @ k` dot with an 8-lane shuffle (3 ops, zero `__syncthreads()`!), update `S = g*S + k*delta`, and **fuse the `S^T @ q` readout into the exact same register loop** before writing `S` back once!
+- **Works on:** `sm_61`+.
 
-**The Trick:**
-Inside the GPU kernel itself, have Warp 0 read the active flags, use **`__ballot_sync`** to get a 32-bit bitmask of valid (`id >= 0`) entries, and use **`__popc(mask & ((1u << lane) - 1))`** to assign each valid entry its exact compacted index in shared memory in **3 clock cycles**—then all warps process only the compacted list!
+### 5.2 Single-Warp 16-Way Split-CTA GDN Decode + Zero-Conflict SMEM Tree Checkpoints
+- **ELI5:** On small batches, split each 128-col head across **16 single-warp CTAs** (16× more parallelism, zero `__syncthreads()`!). For speculative tree verification, checkpoint up to 6 branch-parent states in bank-conflict-free SMEM `s_save[6][32][32]` (24 KiB — fits 2 CTAs/SM even on Pascal!), and only commit the winning branch to global memory at the end.
+- **Works on:** `sm_61`+.
 
-```cpp
-// Compact up to 32 active slots in 3 instructions with zero CPU sync:
-bool active = (lane < total_slots) && (expert_ids[lane] >= 0);
-uint32_t mask = __ballot_sync(0xffffffffu, active);
-if (active) {
-    int dst_idx = __popc(mask & ((1u << lane) - 1u));
-    s_active_slot[dst_idx] = lane;
-    s_active_id[dst_idx]   = expert_ids[lane];
-}
-int n_active = __popc(mask);
-```
-- **Why carry this over:** 100% `sm_61`, zero host sync, super clean for hybrid CPU/GPU MoE (like Gemma 4 26B-A4B).
+### 5.3 Chunked WY / State Space Duality (SSD) Prefill + Token-Parity Double-Buffered Reduction
+- **ELI5:** Running a recurrent layer token-by-token over a 16K prompt is painfully serial. Group tokens into **chunks of 64–256** so intra-chunk interactions become dense matrix multiplications (cuBLAS SGEMM on `sm_61`, Tensor Cores on `sm_80`+ with 3-pass split-FP16), keeping decayed Gram matrices `exp(c_t - c_s) <= 1` so they never overflow. Double-buffer the chunk reduction by token parity (`t & 1`) so Warp 0 solves token `t` while Warps 1..3 already stage token `t+1`.
+- **Works on:** FP32 chunked GDN/SSD works on `sm_61`+ (keep chunk size `CH = 32` to stay under Pascal's 48 KiB SMEM); TC WY path is `sm_80`+.
+
+### 5.4 Dual-Snapshot SWA Ring SSD Conversation Cache
+- **ELI5:** Models with Sliding-Window Attention (SWA) overwrite old ring entries as generation continues, so rewinding to the prompt boundary normally forces a full re-prefill. Keep **two** tiny ring snapshots (live + prompt-end checkpoint `ckbuf_`) so prefix rewind is instant!
+- **Works on:** All GPUs.
 
 ---
 
-### 9. Deduplicated Balanced-Chunk Speculative Expert Verification (`M = 1..4` Weight Reuse)
+## Chapter 6 — MoE Routing, Caching, Verification & Persistent Megakernels
 
-**ELI5:**
-During speculative decoding, you verify `T = 4..8` draft tokens at the same time.
-In an MoE model, Token 1, Token 3, and Token 4 often pick the **exact same expert**.
-If you run each token separately, you load that expert's weights from VRAM **3 separate times**—throwing away 3× memory bandwidth!
+### 6.1 All-In-Register Single-Warp Router + Interval-Bracketed Bit-Exact FP64 Softmax
+- **ELI5:**
+  - **Single-warp router (`topk-moe.cu`):** Assign 1 warp per token, hold all `<= 576` expert logits in registers (zero SMEM!), sanitize `NaN` to `-FLT_MAX` (not `-INF`), run softmax/sigmoid + DeepSeek group top-k + iterative top-K argmax completely in registers!
+  - **Bit-exact parallel FP64 softmax (`router_top10.cu`):** Need bit-identical routing to serial FP64 summation without 512 slow serial FP64 adds? Sum in parallel, bracket `[tot*(1 - 2^-40), tot*(1 + 2^-40)]`; if `(float)(1.0/lo) == (float)(1.0/hi)` (99.9% of rows), the FP32 reciprocal is **proven bit-identical**—only 0.1% boundary rows fall back to serial!
+- **Works on:** `sm_61`+.
 
-**The Trick:**
-1. Build a 64-bit bitmask per expert of which `(token, topk_slot)` pairs chose it (since `T * TOPK <= 64`).
-2. Use `__popcll` (count bits) and `__ffsll` (find next set bit) to group those tokens together into a `VerifyExpertJob` of size `M ∈ {1, 2, 3, 4}`.
-3. If an expert is chosen by 5 tokens, split it into **balanced chunks** (`3 + 2`, not `4 + 1`) so you don't create a slow straggler block.
-4. Load each weight block **once** from VRAM and multiply it against all `M` activation vectors sitting in registers!
+### 6.2 In-Kernel Sparse-ID MoE Compaction & Wave-1 Shared-Expert Folding
+- **ELI5:**
+  - **Sparse-ID compaction (`mmvq.cu`):** When half the `(expert, token)` routing slots are `-1` (CPU misses), Warp 0 compacts active slots in 3 cycles using `__ballot_sync` + `__popc(mask & ((1u << lane) - 1))` inside SMEM—zero CPU sync!
+  - **Wave-1 shared-expert folding (`moe_sh9_q4.cuh`):** Piggyback the shared expert onto `blockIdx.y == 0` of the routed MoE launch (Wave 1, no tail straggler) with an **early `return`** so the compiler keeps register live ranges disjoint (`<= 64` regs, zero spills!). Saves ~200 kernel launches/token.
+- **Works on:** `sm_61`+.
 
-- **Why carry this over:** Turns memory-bound decode GEMV into compute-amortized multi-vector GEMV **without needing Tensor Cores**—huge win on `sm_61` whenever you add speculative/MTP decoding.
+### 6.3 Deduplicated Balanced-Chunk Speculative Verification (`M = 1..4` Weight Reuse)
+- **ELI5:** When verifying `T = 4..8` speculative tokens, multiple tokens often pick the same MoE expert. Build a 64-bit route bitmask per expert, group duplicate tokens with `__popcll`/`__ffsll` into balanced chunks (`3 + 2`, not `4 + 1`), and load each expert's weights **once** from VRAM to multiply against all `M` tokens in registers!
+- **Works on:** `sm_61`+ (amortizes memory bandwidth without Tensor Cores).
 
----
+### 6.4 Persistent Single-Launch MoE Megakernel (`q4_moe.cu::k_fused`)
+- **ELI5:** Launch one persistent grid pulling jobs from `atomicAdd(&ctr[0], 1)`: all Gate/Up blocks first, then Down blocks. Each Down block spins on its expert's completion counter, reads Gate/Up outputs via **`__ldcg`** (bypassing L1 so it never reads stale cache lines!), runs SwiGLU + warp FWHT-128 in SMEM, and streams Down rows. Last block out resets the counters.
+- **Works on:** `sm_61`+ (use plain volatile spin on `sm_61`, `__nanosleep(64)` on `sm_70`+).
 
-### 10. 3-Clip MSE-Optimal INT4 KV Quantization in Warp Registers
-
-**ELI5:**
-When squeezing a KV cache vector into 4-bit integers (`-8..+7`), the naive way sets the scale to `max(|x|) / 7`.
-Problem: if **one single outlier** in a 32-element group is huge (say `10.0`) while the other 31 numbers are tiny (`0.5`), the naive scale squashes all 31 normal numbers into `0`—destroying attention accuracy!
-
-**The Trick:**
-Before writing the quantized 4-bit KV values to VRAM, have the warp test **3 candidate clips** right inside registers: `clip ∈ {1.0, 0.85, 0.70}` of `absmax`.
-For each clip, quantize → dequantize → compute squared error `(x - x_hat)²` → sum across the warp with `__shfl_xor_sync`. Pick whichever clip had the **lowest total squared error (MSE)** and store that one!
-
-- **Why carry this over:** Pure FP32 + warp shuffles (full-rate on `sm_61`). You only pay this tiny cost *once* when writing a new token to KV cache (negligible time), and you get noticeably better long-context recall at 4-bit KV!
-
----
-
-### 11. Fused GQA Decode Attention + Loop-Hoisted KV Format
-
-**ELI5:**
-In Grouped-Query Attention (GQA), multiple Query heads (e.g., 4 or 8 Q heads) share the **exact same K and V heads**.
-If you launch 1 thread block per Q head, you read the entire K and V cache from VRAM **4× to 8× redundantly**!
-Instead, assign **one block to all Q heads sharing a KV head** so each K/V token is loaded from VRAM **once** and dotted against all `NREP` Q heads in registers.
-Also: **hoist KV format checks (`if (kv_type == Q4)`) OUTSIDE the token loop** (via C++ template parameters `template <KvFmt FMT>`). Checking an `if` inside the inner loop adds branch/predication overhead on every single KV token.
-
-- **Why carry this over:** Mandatory for any modern LLM (Qwen, Gemma 4, Llama). Cuts attention memory traffic by `NREP`× (up to 8×).
+### 6.5 MoE Cache & PCIe Streaming: `__stwt`, Capped LFU, DMA Coalescing & `slab_ptrs`
+- **ELI5:**
+  - **`__stwt` write-through 2-CTA fetch stream (`k_fetch`):** Stream missing experts from Host RAM with 2 blocks on a high-priority stream, 4-in-flight `uint4` loads, and `__stwt` stores so incoming weights bypass the 2 MB L2 hallway shelf and leave 12/14 SMs free for math!
+  - **Capped decayed-LFU (`fminf(4.0f, cnt + 1.0f)`):** Prevents old-topic experts from piling up huge scores; stale experts evict in ~34 tokens instead of ~117!
+  - **Contiguous-run DMA coalescing:** Sort cold expert IDs and merge adjacent runs (`12, 13, 14, 15`) into **one `cudaMemcpyAsync`**.
+  - **Unified `slab_ptrs` table (`q4_tier.cu`):** Point hot experts to VRAM and cold experts to `cudaHostGetDevicePointer` pinned RAM in one uniform pointer array so kernels read both transparently with zero branching.
+- **Works on:** `sm_61`+.
 
 ---
 
-### 12. Fused Gate+Up SwiGLU & One-Time Q8_1 Activation Quantization
+## Chapter 7 — Vocab Head, Sampling & Speculative Decoding
 
-**ELI5:**
-Two simple "don't do the same work twice" rules:
-1. **Quantize activations (`FP32 → Q8_1`) ONCE, reuse many times:** In every layer, `Q`, `K`, and `V` all multiply the *exact same* normalized input vector `x`. Similarly, `Gate` and `Up` multiply the *exact same* post-attention vector. Quantize `x` to `Q8_1` once into a scratch buffer and pass that quantized buffer to all of them.
-2. **Fuse `Gate` + `Up` + `SiLU/GeGLU` into one kernel:** Don't write `gate` to VRAM, write `up` to VRAM, launch a third kernel to read both and compute `silu(gate) * up`, and write it back. Compute `gate` and `up` side-by-side in the same thread, apply `silu(gate) * up` (or `gelu(gate) * up` for Gemma 4) right in registers, and write the single activated result once!
+### 7.1 2-Stage GPU Greedy Argmax & Ballot-Guarded Half-Warp Bitonic Top-16 Epilogue
+- **ELI5:**
+  - Never copy 262,144 floats (1 MB) to the CPU to find `argmax`—reduce on GPU and copy **4 bytes**!
+  - Even better (`mmq_few_topk16_update`): attach a **16-lane register top-16 tracker** directly to the end of your LM-head GEMV. Check `__ballot_sync(hw_mask, new_k > thresh)` on each tile: 99.9% of tiles fail the ballot (1-cycle skip!), 0.1% do a 16-lane register bitonic merge. **Skips writing 1 MB of logits to VRAM altogether!**
+- **Works on:** `sm_61`+ (pure warp shuffles + `__ballot_sync`).
 
-- **Why carry this over:** Eliminates 2–3 full VRAM round-trips and 3–4 kernel launches per layer.
+### 7.2 Exact 2-Stage 4-Bit Bit-Plane LM Head (Cauchy-Schwarz Screening) & Exact Top-128 Histogram
+- **ELI5:** An LM head (262K × 2048) weighs 500–900 MB! Do you really need to read full-precision weights for all 262,000 words when 261,900 of them aren't even close to winning?
+  - **Stage 1 (Exact Argmax, `vhead_bitplane.cu`):** Repack LM-head weights into a half-size 4-bit hi-nibble plane + rounded-**UP** residual L2 norms (`rho_sb`). Stream ONLY the 4-bit plane, compute exact mathematical upper bounds `approx + rho * ||x||` per 16-row tile, run a 1.5 µs exact dot on the best approximate row (`seed`) to tighten the lower bound, then run exact dots **only** on the handful of tiles whose upper bound beats the seed! Reduce via 64-bit order-preserving `atomicMax((ordered_u32(val) << 32) | (~row))`. **~2× less DRAM traffic, 100.000% mathematically exact!**
+  - **Exact Top-128 for Sampling (`ink_head_screen.cuh`):** In Stage 1, build a 65536-bin histogram of the top 16 bits of `order_key(lower_bound)` to find the guaranteed 128th-place threshold `T`, then run exact dots only on rows with `upper_bound >= T` and bitonic-sort them!
+- **Works on:** `sm_61`+ (just use `dp4a` instead of `m16n8k32` in Stage 1).
 
----
+### 7.3 SMEM Penalty Bitmap & Support-Invariant Gumbel-Max Coupling (`sampler.cu`)
+- **ELI5:**
+  - **SMEM penalty bitmap:** Set 1 bit per token in history via `atomicOr` in SMEM (`vocab / 32` words) so repetition-penalty checks are `O(1)` instead of scanning the entire history window for every vocab word!
+  - **Support-invariant Gumbel-Max (`gumbel_exp`):** Sample by picking `argmax(p_i / -log(hash(seed, step, token_id)))`. Because each token's random noise depends only on its own ID (not on sort order), drafter and target agree on shared tokens during speculative decoding even when their top-k candidate sets differ!
+- **Works on:** `sm_61`+. *(Note: `sampler_greedy_cluster_kernel` DSMEM argmax is `sm_90`+ only.)*
 
-## Part 2 — Host, PCIe, RAM & CPU Tricks
-
-### 13. Capped Decayed-LFU Expert Cache (`cnt = min(4.0, cnt + 1.0)`)
-
-**ELI5:**
-When caching MoE experts in VRAM, you track how "popular" each expert is (`cnt += 1` when used, `cnt *= 0.96` every token).
-Bug with uncapped counts: if you spend 500 tokens talking about Python, Python experts build up a score of `25.0`. Then you switch to writing Italian prose—it takes **~117 tokens** for the stale Python experts to decay below `1.0` and get evicted!
-**The 1-line fix:** Cap the score at `4.0f` (`cnt = fminf(4.0f, cnt + 1.0f)`). Now stale experts decay away in **~34 tokens**, adapting 3.5× faster to topic changes!
-
----
-
-### 14. Contiguous-Run DMA Coalescing
-
-**ELI5:**
-During prefill, if you need to copy cold experts #12, #13, #14, #15 from Host RAM to VRAM, calling `cudaMemcpyAsync` **4 separate times** pays 4× PCIe/driver submission overhead.
-Sort the requested expert IDs, detect adjacent runs (`12..15`), and merge them into **one single `cudaMemcpyAsync`** of `4 * expert_bytes`!
+### 7.4 On-GPU Zero-Sync Suffix-Index + Tree16 Builder & 1-Launch All-Layer State Commit
+- **ELI5:** Keep 2-gram/3-gram suffix hash tables in VRAM (`q4_tree_bw.cu`), build a 16-node speculative tree completely on GPU (combining MTP/DFlash2 chains + runner-up forks + suffix grafts), preserve out-of-top-16 probability mass via a 16-way split-K tail sink (`tree_verify_kernels.cu`), and commit only the accepted branch across all layers in **1 tiny grid launch** (`ink_spec.cuh`). Zero CPU-GPU sync!
+- **Works on:** `sm_61`+.
 
 ---
 
-### 15. Host-Backed KV Store Patterns (Only Needed When KV Exceeds VRAM)
+## Chapter 8 — Multi-GPU (No NVLink!), Hybrid CPU-GPU & CUDA Graphs
 
-If you ever support 256K–512K context where KV cache won't fit in VRAM, steal these 4 sub-tricks from Betelgeuse's `qsa-host-store.cu`:
-1. **GPU Hot Block Cache + Admission Threshold:** Don't evict a hot GPU KV block just because a cold block was touched by 1 single token—require `admit_rows` touches before promoting it.
-2. **64-bit Dirty-Row Bitmask Writeback:** Track which rows inside a 64-token KV block were modified with a single `uint64_t`. On flush to Host RAM, coalesce contiguous dirty bits into one DMA transfer.
-3. **Inverted Residency During Prefill:** Keep KV GPU-resident while prefilling (fast!), don't even allocate host KV RAM until prefill finishes, then flush layer-by-layer to RAM at the prefill→decode handoff so decode gets the VRAM back.
-4. **Zero-Sync GPU Bitmap Union:** If doing sparse attention, build the union of selected KV blocks on GPU using `atomicOr` + `__popc` + prefix scan—never sync to the CPU mid-layer.
+### 8.1 Graph-Safe Self-Incrementing Mapped-Memory Doorbell & Autonomous Peer GPUs
+- **ELI5:** Polling `cudaEventQuery` from the CPU costs 10–22 µs per spin and breaks CUDA Graphs.
+  - **Self-incrementing doorbell (`hybrid_doorbell.cu`):** Put a tiny struct in pinned mapped host RAM. Inside the CUDA Graph, the GPU increments `*(volatile uint32_t*)seq` **in-place** (never pass `seq + 1` as a kernel argument—CUDA Graphs freeze arguments as constants!), calls `__threadfence_system()`, and writes the ring counter. CPU workers (or Peer GPU 1) spin on it and reply in **<1 µs**!
+  - **Uncached collect (`__ldcv`):** When the GPU reads results written by CPU or Peer GPU from mapped host memory, ALWAYS use **`__ldcv`** (load cache-volatile, bypassing L1) so it never reads stale L1 cache lines from the previous layer!
+  - **Last-CTA-out completion flag:** For multi-block peer scatters, use `if (atomicAdd(done_cnt, 1) == gridDim.x - 1) { __threadfence_system(); *flag = seq; }` so the receiver only wakes when *every* block has finished writing.
+- **Works on:** `sm_61`+ (remember: plain volatile spin on `sm_61`, no `__nanosleep`).
 
----
+### 8.2 PCIe PHB/ACS P2P Poisoning Guard & Remote-Side Pre-Reduction
+- **ELI5:**
+  - **Never blindly call `cudaDeviceEnablePeerAccess`!** Walk `/sys/bus/pci/devices/<bdf>` ancestor bridges (and run a tiny bidirectional data+latency probe). If GPUs don't share a PCIe switch (PHB/SYS topology—like most dual-GPU workstations), skip P2P completely and use portable pinned mapped host RAM.
+  - **Remote pre-reduction (`remote_expert_opt.cu`):** In multi-GPU MoE, don't ship `K=8` separate expert outputs back over PCIe—compute the router-weighted sum **on the peer GPU** and ship **1 single reduced vector** (up to 8×–10× less PCIe traffic!).
+- **Works on:** `sm_61`+.
 
-### 16. Exact Non-VNNI AVX2 / AVX-512BW INT8 Dot Product (For Xeon W-2123 CPU Fallback)
+### 8.3 Dual-Path PCIe 2-GPU AllReduce Without NVLink (`allreduce.cu`)
+- **ELI5:**
+  - **Small tensors (`< 1 MB`, decode):** Launch 8 blocks that write `FP16`/`BF16` wire values to mapped pinned host RAM, `__threadfence_system()`, and have each block write a monotonic token to its own **64-byte cache-line-padded arrival slot** (no host atomics needed!). Round local values through the same wire type before summing so both GPUs stay **bit-for-bit identical** (prevents TP drift!).
+  - **Large tensors (`>= 1 MB`, prefill):** Pipeline `cudaMemcpyAsync` in 512 KB–2 MB chunks on a dedicated copy stream so SMs stay free for compute.
+- **Works on:** `sm_61`+ (on `sm_61`, use FP16 or FP32 wire + plain volatile spin instead of BF16 + `__nanosleep`).
 
-**ELI5:**
-Newer CPUs have `AVX-VNNI` (`vpdpbusd`) for fast 8-bit integer dot products. Your Xeon W-2123 (Skylake-X) has AVX-512F/BW/VL, **not** VNNI.
-How do you multiply two signed `int8` arrays (`w` and `q`) on a non-VNNI CPU without converting to slow `int16` first?
-Use the classic sign-flip trick:
-1. Take the absolute value of `w`: `abs_w = abs(w)` (now unsigned `0..128`).
-2. Flip the sign of `q` wherever `w` was negative: `signed_q = sign(q, w)`.
-3. Multiply-add adjacent pairs with `maddubs_epi16(abs_w, signed_q)` — **guaranteed never to overflow `int16`** because `2 * 128 * 127 = 32,512 < 32,767`!
-4. Sum pairs to `int32` with `madd_epi16(prod16, ones16)`.
+### 8.4 Exact Non-VNNI AVX2 / AVX-512BW INT8 CPU Dot Product (For Xeon W-2123)
+- **ELI5:** No `AVX-VNNI` on your CPU? Flip signs so `w` becomes unsigned `0..128` (`abs_epi8`), flip `q` where `w` was negative (`sign_epi8`), and run `maddubs_epi16(aw, sq)` + `madd_epi16(p16, 1)`. Guaranteed **never to overflow `int16`** (`2 * 128 * 127 = 32,512 < 32,767`)! Trivially widens to 64-byte AVX-512BW `_mm512_maddubs_epi16`.
+- **Works on:** Any AVX2 / AVX-512BW CPU (including Skylake-X Xeon W-2123).
 
-**Copy-paste pattern (AVX2; trivially widenable to 64-byte AVX-512BW `_mm512_maddubs_epi16`):**
-```cpp
-// Exact dot product of 32 signed int8 weights (w) and 32 signed int8 activations (q), NO VNNI needed:
-__m256i aw   = _mm256_abs_epi8(w);           // unsigned 0..128
-__m256i sq   = _mm256_sign_epi8(q, w);       // flip sign of q where w < 0
-__m256i p16  = _mm256_maddubs_epi16(aw, sq); // 16 x int16, never overflows!
-__m256i p32  = _mm256_madd_epi16(p16, _mm256_set1_epi16(1)); // 8 x int32
-acc = _mm256_add_epi32(acc, p32);
-```
-- **Why carry this over:** Exact, bit-identical INT8 CPU math on your Xeon W-2123 for any CPU-offloaded MoE experts or dense overflow layers.
+### 8.5 VRAM-Guarded LRU CUDA Graph Cache + OOM Retry
+- **ELI5:** Every captured CUDA Graph shape eats hidden driver VRAM. Before `cudaGraphInstantiate`, check `cudaMemGetInfo`; if `free < MIN_FREE_MIB`, evict the oldest (LRU) graph. If instantiation still returns `cudaErrorMemoryAllocation`, sync, evict another graph, and retry! Also chunk huge graphs every ~512 nodes.
+- **Works on:** `sm_61`+.
 
 ---
 
-### 17. Decode-Phase-Only Pinned Host Arenas + Graph Rebuild on KV Shrink
+## Chapter 9 — Tricks to Skip & The "New Engine From Scratch" Golden Checklist
 
-**ELI5:**
-Pinning (`cudaHostRegister` / `cudaHostAlloc`) gigabytes of host RAM makes PCIe transfers 2–3× faster, but locks that RAM so Linux can't swap or page-cache it.
-- If you have tight RAM (16 GB), pin only during decode and unpin during prefill.
-- If you have plenty of RAM (64 GB on your Proxmox host), pinning at startup is simpler and avoids transition pauses—just remember that **whenever elastic KV grows and shrinks an expert cache pool, you must update the pointer tables AND recapture the CUDA graph** (`gpu_fetch_rebuild`), otherwise the old graph reads evicted slots and crashes.
+### Tricks Usually NOT Worth Carrying Into a Clean-Room Engine
+1. **`sm_80`+-only `mul_mat_q_few` (`cp.async` + `mma.sync`) / FP16 TC Indexer:** Skip for `sm_61`; use `__dp4a` register-blocked tiles instead.
+2. **Decompressing 4-bit KV into an F16 scratch buffer before Attention:** Wastes VRAM and hits `sm_61`'s 1/64 FP16 penalty—always use **fused quantized attention** (Chapter 2.3 / 3.3).
+3. **Learned per-model CPU routing oracles (I2O2 ResMLP):** High training/maintenance burden, breaks KISS, needs VNNI to shine.
+4. **O_DIRECT NVMe live KV paging:** Drops decode to ~4 tok/s if it thrashes; only for 512K+ exceeding RAM.
+5. **CUB-dependent top-k:** Adds version lock and host fallback syncs; a 60-line warp-radix + bitonic kernel has zero dependencies.
 
----
-
-### 18. 2-Stage GPU Greedy Argmax
-
-**ELI5:**
-Never `cudaMemcpy` a 262,144-float logit array (1 MB) back to the CPU just to call `std::max_element`!
-Run a tiny 2-stage GPU reduction (`argmax_partial` → `argmax_final`) and transfer **4 bytes** (one `int32_t` token ID) over PCIe. (Or use Trick #5's fused top-16 LM-head epilogue to skip writing logits completely!)
-
----
-
-## Part 3 — Tricks From Betelgeuse You Should SKIP (For Now)
-
-Not every optimization is worth the complexity or works on `sm_61`:
-
-1. **`mul_mat_q_few` (`cp.async` + `mma.sync` int8/FP4 Tensor Cores):** Requires `sm_80`+ (Ampere). Won't compile/run on Pascal `sm_61`. For `sm_61` multi-token batches (`T = 2..32`), use `__dp4a` register-blocked tiles instead (Trick #9).
-2. **Tensor-Core FP16 Indexer (`lightning_indexer_compact_tc`):** Requires `sm_70`+ Tensor Cores. Slow on `sm_61`.
-3. **NVFP4 KV → F16 Tile Materialization:** Dequantizing 4-bit KV into a full F16 scratch buffer before FlashAttention wastes VRAM and hits `sm_61`'s slow FP16 path. **Fused quantized attention** (dequantizing Q4/Q8 KV directly in registers into FP32 accumulators) is faster and uses less memory.
-4. **Learned CPU Routing Oracle (I2O2 ResMLP):** Requires training and shipping custom per-model neural networks to predict which MoE experts will fire next. High maintenance, breaks KISS, and is 2–3× slower without AVX-VNNI. Only consider after your engine is already PCIe-bound and rock-solid.
-5. **O_DIRECT NVMe KV Paging:** Only matters at 512K+ context when KV overflows 64 GB RAM; thrashing drops decode to ~4 tok/s.
-6. **CUB-Based Threshold Top-K (`qsa_thresh_topk`):** Needs a host-side fallback flag check and drags in CUB version dependencies. A self-contained warp-radix + bitonic top-k kernel (like Strata's `qsa_select.cu`) has zero host syncs and zero external dependencies.
-
----
-
-## Part 4 — "Building a New Engine From Scratch" Golden Checklist
-
-When you sit down to write the first line of a brand-new CUDA inference engine (e.g., for Gemma 4 or any future architecture):
-
-1. **Zero-copy GGUF first:** `mmap` weights directly, keep quantization blocks intact, never allocate unnecessary FP16 weight copies.
-2. **Never use `half2` math on `sm_61`:** Guard all `half2` ALU behind `#if __CUDA_ARCH__ >= 700` (or `>= 750`). Use FP32 + `__dp4a` + `prmt.b32` + `__vsub4` everywhere on `sm_61`.
-3. **No hardcoded dimensions or GPU counts:** Read `n_layers`, `n_heads`, `n_kv_heads`, `head_dim`, `vocab_size`, `sm_count`, and `free_vram` at runtime.
-4. **Quantize activations once, fuse everything adjacent:** `RMSNorm → Q8_1` once before Q/K/V; fused `Gate+Up+Act`; fused `GQA` reading KV once per KV-head; fused `LM-Head + Top-16` epilogue (or 2-stage GPU argmax).
-5. **Respect L2 and PCIe:** Use `__stwt` + 2-CTA high-priority stream for H2D weight/expert streaming; coalesce contiguous DMA runs; cap LFU eviction counts (`<= 4.0f`).
-6. **Respect 8 GB VRAM cards:** Put prefill scratch in CUDA VMM and unmap it at prefill→decode; wrap `cudaGraphInstantiate` with an LRU + free-VRAM guard and drain VMM caches first.
-7. **Always build a CPU/FP32 reference test per kernel:** Before optimizing any kernel, verify its output against a 10-line FP32 reference (max abs diff & cosine similarity). Never debug a broken kernel inside a full 60-layer model!
+### The 10-Point Day-1 Checklist (Building From Scratch)
+1. **Zero-copy GGUF `mmap` from Day 1:** Keep quantized blocks intact; never upcast weights to FP16 in RAM/VRAM.
+2. **Zero hardcoded shapes or GPU counts:** Read every dimension, `sm_count`, and `free_vram` at runtime.
+3. **Guard all `half2` ALU behind `#if __CUDA_ARCH__ >= 700`:** Use FP32 + `__dp4a` + `prmt` + `__vsub4` on `sm_61`.
+4. **Respect 2-byte GGUF alignment (`ld32_b2`)** and **48 KiB SMEM** on `sm_61`.
+5. **Quantize `x` to `Q8_1` once** per norm; **fuse** `RMSNorm+Mul+RoPE+KV-write` and `Gate+Up+Act`.
+6. **Fuse GQA attention** (read KV once for all `NREP` Q heads), pre-fold Gemma softcap into `Q`, use template-hoisted KV formats, and add 3-clip MSE Q4 KV (or SealKV) + warp FWHT.
+7. **Never write 1 MB of vocab logits for greedy/top-k:** Use 2-stage GPU argmax, ballot-guarded top-16 LM-head epilogue, or 2-stage 4-bit Cauchy-Schwarz bit-plane screening.
+8. **Protect L2 and PCIe:** `__stwt` + 2-CTA high-priority stream for H2D weight/expert streaming, contiguous DMA coalescing, capped LFU (`<= 4.0f`), remote-side MoE pre-reduction, and PHB P2P probing.
+9. **Protect 8 GB VRAM:** VMM-backed prefill scratch unmapped at prefill→decode, `vmm_drain_cached` + VRAM-guarded LRU CUDA Graph cache, self-incrementing mapped-memory doorbells with `__ldcv`.
+10. **Unit-test every kernel against a 10-line FP32 CPU reference** (max abs diff + cosine similarity) *before* wiring it into a full model!
