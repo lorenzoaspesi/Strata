@@ -35,6 +35,13 @@
   <span class="st-header__spacer"></span>
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
+  <div class="model-picker" id="model-picker" hidden>
+    <button class="st-btn st-btn--secondary model-picker__btn" id="model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Switch model">
+      <span class="model-picker__label" id="model-label"></span>
+      <svg class="st-icon st-icon--sm model-picker__chev"><use href="web/sprite.svg#i-chevron"/></svg>
+    </button>
+    <div class="model-picker__menu" id="model-menu" role="listbox" aria-label="Models" hidden></div>
+  </div>
   <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark" data-i18n-title="theme.title" data-i18n-label="theme.label">
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
@@ -196,6 +203,19 @@
         </div>
         <dl class="facts" id="cc-facts"></dl>
         <p class="muted small cc-note" id="cc-note"></p>
+      </div>
+
+      <div class="st-card cc-card" id="dc-card" hidden>
+        <div class="req-head"><span class="card-title">Disk session cache</span><span class="muted small" id="dc-sum"></span></div>
+        <div class="cc-bars" id="dc-bars">
+          <div><div class="bar-row"><span>Disk space used</span><span class="muted" id="dc-space-text">&ndash;</span></div>
+            <div class="st-progress"><div class="st-progress__bar" id="dc-space-bar" style="width:0%"></div></div></div>
+          <div><div class="bar-row"><span>Live conversation</span><span class="muted" id="dc-live-text">&ndash;</span></div>
+            <div class="st-progress"><div class="st-progress__bar" id="dc-live-bar" style="width:0%"></div></div></div>
+        </div>
+        <dl class="facts" id="dc-facts"></dl>
+        <div class="mcp-server__tools" id="dc-sessions" hidden></div>
+        <p class="muted small cc-note" id="dc-note"></p>
       </div>
 
       <div class="st-card mcp-card" id="mcp-card" hidden>

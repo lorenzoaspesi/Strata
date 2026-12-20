@@ -312,8 +312,10 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     default_model_name,
     desktop_vram_note,
     explicit_no_key,
+    hash_api_key,
     host_allowed,
     host_name,
+    is_key_hash,
     key_list,
     key_matches,
     matched_key,
@@ -1499,20 +1501,23 @@ class StrataEngine:
         finally:
             ctl.release()
 
-    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None, drain: bool = False) -> dict:
         with self._exclusive_control():
-            return self._vram(reserve_mib, timeout, device)
+            return self._vram(reserve_mib, timeout, device, drain=drain)
 
-    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None, drain: bool = False) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
-        started with.  -> the engine's figures (expert_slots, expert_cache_mib, vram_free_mib, ...); raises ValueError
-        with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
+        started with.  `drain=True` allows temporarily releasing all expert cache segments down to 0 while idle (e.g.
+        for GPU vision wake) before restoring 100% of the cache prior to prefill.  -> the engine's figures; raises
+        ValueError with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         if device is not None and reserve_mib is None:   # per-GPU (#533): a device only makes sense with an explicit reserve.
             raise ValueError("VRAM with a device needs an explicit reserve_mib")
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
+        if drain:
+            cmd += " drain"
         self.proc.stdin.write(cmd + "\n")
         self.proc.stdin.flush()
         deadline = time.time() + timeout
@@ -3404,8 +3409,13 @@ class Vision:
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
-        self.elastic = cfg.get("elastic") is True
+        self.swap_vram = bool(cfg.get("gpu") and cfg.get("swap_vram") is True)
+        self.swap_supported = False
+        self.sleeping = False
+        self._explicit_swap_mib = bool(cfg.get("swap_mib"))
+        self.elastic = (cfg.get("elastic") is True) and not self.swap_vram
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
+        self.swap_mib = int(cfg["swap_mib"]) if self._explicit_swap_mib else self.elastic_mib
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
             try:
@@ -3444,6 +3454,8 @@ class Vision:
         args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
+            if cfg.get("swap_vram") is True:
+                args.append("--swap-vram")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
         limit = Vision.token_limit(cfg)
@@ -3571,6 +3583,12 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.swap_supported = "swap" in words[3:]
+        self.sleeping = self.swap_supported
+        if self.swap_supported:
+            idx = words.index("swap", 3)
+            if idx + 1 < len(words) and words[idx + 1].isdigit() and not self._explicit_swap_mib:
+                self.swap_mib = int(words[idx + 1]) + 256
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3658,9 +3676,54 @@ class Vision:
         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
         self.close()
         self.stopped = True
-        if self.elastic and self.on_cpu:                # the next start tries the card again
+        self.sleeping = False
+        if (self.elastic or self.swap_vram) and self.on_cpu:   # the next start tries the card again
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
+
+    def wake(self) -> float:
+        """Upload stashed host-RAM vision weights back to the GPU before encoding; returns elapsed ms."""
+        if not self.swap_supported or self.on_cpu:
+            return 0.0
+        with self.lock:
+            if not self.sleeping:
+                return 0.0
+            if self.proc is None or self.proc.stdin is None:
+                raise RuntimeError("the picture reader is not running")
+            self.proc.stdin.write("WAKE\n")
+            self.proc.stdin.flush()
+            try:
+                line = self._readline(VISION_ENCODE_S, "the vision encoder did not wake").strip()
+            except RuntimeError:
+                self.stopped = True
+                self.sleeping = False
+                raise
+            if not line.startswith("OK"):
+                msg = line[4:] if line.startswith("ERR ") else (line or "the vision encoder stopped")
+                raise RuntimeError(f"vision encoder wake failed: {msg}")
+            self.sleeping = False
+            parts = line.split()
+            try:
+                return float(parts[1]) if len(parts) > 1 else 0.0
+            except ValueError:
+                return 0.0
+
+    def sleep(self) -> None:
+        """Release GPU weights and work buffers back to free VRAM right after encoding."""
+        if not self.swap_supported or self.on_cpu:
+            return
+        with self.lock:
+            if self.sleeping or self.proc is None or self.proc.stdin is None or self.stopped:
+                return
+            try:
+                self.proc.stdin.write("SLEEP\n")
+                self.proc.stdin.flush()
+                line = self._readline(30.0, "the vision encoder did not sleep").strip()
+                if line.startswith("OK"):
+                    self.sleeping = True
+            except (OSError, ValueError, RuntimeError):
+                self.stopped = True
+                self.sleeping = False
 
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
@@ -3685,26 +3748,14 @@ class Vision:
 
     @staticmethod
     def load(source: str) -> bytes:
-        if source.startswith("data:"):
-            try:
-                return base64.b64decode(source.split(",", 1)[1])
-            except (IndexError, ValueError) as e:                # no comma, or not base64
-                raise ValueError(f"the image's data: URL could not be read ({e})") from None
-        if source.startswith(("http://", "https://")):
-            return Vision.download(source)
-        path = source[7:] if source.startswith("file://") else source
-        # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
-        # a drive, is a client's spelling of file:///C:/x.png)
-        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
-        if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
-            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
-                             "file://host/...) are not read")
-        if path and os.path.isfile(path):
-            try:
-                return Path(path).read_bytes()
-            except OSError as e:
-                raise ValueError(f"the image could not be read from {path} ({e})") from None
-        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+        """Fork security policy: only inline `data:` base64 image URLs are accepted.
+        Outbound HTTP(S) fetching (SSRF) and local filesystem reads (`file://` or paths) are unconditionally disabled."""
+        if not isinstance(source, str) or not source.startswith("data:"):
+            raise ValueError("only data: base64 image URLs are accepted (outbound HTTP and local file reads are disabled)")
+        try:
+            return base64.b64decode(source.split(",", 1)[1])
+        except (IndexError, ValueError) as e:                # no comma, or not base64
+            raise ValueError(f"the image's data: URL could not be read ({e})") from None
 
     @staticmethod
     def download(url: str) -> bytes:
@@ -4714,6 +4765,7 @@ class Service:
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
+        self.disk_cache = None                        # --disk-cache-path: automatic token-prefix disk session cache
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
@@ -4725,9 +4777,17 @@ class Service:
         # automatically route non-thinking requests (enable_thinking=false) to stock single-pass (loop_passes=1)
         # unless the request explicitly sets loop_passes.
         self.loop_direct_t1 = False
+        # Opt-in (--ban-cjk / --ban-non-latin): precomputed {tid: -100.0} script mask
+        self.ban_cjk_bias: dict[int, float] | None = None
+        self.ban_script_mode: str | None = None
+        self._ban_cjk_warned = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
+        self.active_profile: str | None = None          # Unified config.json: active profile key inside "profiles"
         self.config_lock = threading.Lock()
+        self.switch_target = None                       # Path to switch to via execv when POST /switch-model succeeds
+        self.switch_profile: str | None = None          # Unified config.json: profile name to switch to via execv
+        self._switch_ev = threading.Event()
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
         # matters); empty = no CORS headers at all, as before
         self.cors_origins: list[str] = []
@@ -5052,6 +5112,8 @@ class Service:
                         r = session_file(self, action, path, SessionRefused)
                     else:
                         r = self.engine.session_file(action, path)
+                    if action == 'restore' and self.disk_cache is not None:
+                        self.disk_cache.invalidate_live()
                 except SessionRefused as e:
                     body = error(e.status, str(e))
                     body[1]["error"]["kind"] = e.kind
@@ -5163,6 +5225,62 @@ class Service:
             room = min(room, shared)
         return room
 
+    def loading_state(self) -> dict:
+        """Report model loading progress (state, percent, stage, elapsed_s, error) for /health and the WebUI progress bar."""
+        prof = getattr(self, "active_profile", None) or self.model
+        if self.loaded():
+            return {"state": "ready", "percent": 100, "stage": "Ready", "elapsed_s": 0, "profile": prof}
+        err = getattr(self, "last_start_error", None)
+        starting = bool(getattr(self.engine, "starting", False))
+        if err and not starting:
+            return {"state": "error", "percent": 0, "stage": "Engine failed to start", "error": err[:400], "profile": prof}
+        if not starting:
+            return {"state": "unloaded", "percent": 0, "stage": "Unloaded", "elapsed_s": 0, "profile": prof}
+        t0 = getattr(self, "_bg_load_started", None) or getattr(self, "started_at", None) or time.monotonic()
+        elapsed = max(0, int(time.monotonic() - t0))
+        pct, stage = 8, "Starting engine…"
+        log_path = None
+        spawn = getattr(self.engine, "spawn", None)
+        if isinstance(spawn, (tuple, list)) and len(spawn) >= 4 and spawn[3]:
+            log_path = Path(spawn[3])
+        if log_path and log_path.is_file():
+            try:
+                raw = log_path.read_bytes()[-16384:].decode("utf-8", "ignore")
+                # Only look at the latest engine start segment
+                marker = "engine started:"
+                if marker in raw:
+                    raw = raw[raw.rfind(marker):]
+                low = raw.lower()
+                if "memory guard" in low or "file tier" in low:
+                    pct, stage = 15, "Reading model weights…"
+                if "expert cache" in low:
+                    pct, stage = 30, "Filling GPU 0 expert cache…"
+                if "pre-filled" in low or "layer split, cuda1" in low:
+                    pct, stage = 52, "Loading GPU 1 expert cache…"
+                if "prompt kernels" in low or "fileexpertsource:" in low:
+                    pct, stage = 65, "Loading RAM expert cache…"
+                    # Smoothly interpolate 65% -> 94% using /proc/<pid>/io read_bytes vs RAM budget
+                    m_bud = re.search(r"RAM budget\s+([0-9.]+)\s*GiB", raw)
+                    proc = getattr(self.engine, "proc", None)
+                    if m_bud and proc and getattr(proc, "pid", None):
+                        try:
+                            bud_b = float(m_bud.group(1)) * (1024 ** 3)
+                            io_txt = Path(f"/proc/{proc.pid}/io").read_text(encoding="utf-8")
+                            m_rb = re.search(r"^read_bytes:\s*(\d+)", io_txt, re.M)
+                            if m_rb and bud_b > 0:
+                                rb = int(m_rb.group(1))
+                                frac = min(1.0, max(0.0, rb / (bud_b * 1.15)))
+                                pct = 65 + int(frac * 29)
+                                stage = f"Loading RAM expert cache ({rb / (1024**3):.1f} / {float(m_bud.group(1)):.1f} GiB)…"
+                        except OSError:
+                            pass
+                if "mtp" in low and ("draft" in low or "loaded" in low):
+                    pct = max(pct, 95)
+                    stage = "Finalizing MTP draft head…"
+            except OSError:
+                pass
+        return {"state": "loading", "percent": pct, "stage": stage, "elapsed_s": elapsed, "profile": prof}
+
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
         or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
@@ -5252,6 +5370,81 @@ class Service:
         since 0.1.39; 0 refuses the command with its reason).  The Qwen3.6 engine path (src/qwen35/q36_engine.cu) reports no such key and
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
+
+    @contextlib.contextmanager
+    def _vision_swap_scope(self, *, active: bool = True):
+        """Manage per-request VRAM swap (`vision.swap_vram: true`, caller holds `self.fifo`).
+
+        Shrinks the engine's segmented expert cache, wakes `strata-vision` from pinned host RAM, yields so all
+        images of the request are encoded on GPU, then puts `strata-vision` back to sleep and restores 100% of
+        the engine's expert cache BEFORE prefill/decode begins.
+        """
+        v = self.vision
+        if not active or v is None:
+            yield
+            return
+        if not getattr(v, "swap_vram", False):
+            self._vision_up()
+            yield
+            return
+
+        def _shrink_for_vision(mib: int):
+            try:
+                self.engine.vram(mib, drain=True)
+            except TypeError:
+                self.engine.vram(mib)
+
+        shrunk = False
+        wake_ms = 0.0
+        try:
+            if not v.alive():
+                if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                    try:
+                        _shrink_for_vision((self._engine_reserve() or 0) + v.swap_mib)
+                        shrunk = True
+                        time.sleep(0.1)
+                    except ValueError as e:
+                        self.vision_no_shrink = "--vram-elastic" in str(e)
+                try:
+                    v.restart()
+                except Exception as e:
+                    raise EngineDied(f"the image encoder failed to start: {e}") from e
+
+            if getattr(v, "swap_supported", False) and not getattr(v, "on_cpu", False):
+                if not shrunk and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                    try:
+                        _shrink_for_vision((self._engine_reserve() or 0) + v.swap_mib)
+                        shrunk = True
+                    except ValueError as e:
+                        self.vision_no_shrink = "--vram-elastic" in str(e)
+                        if not self.vision_no_shrink_said:
+                            print(f"[strata] images: expert cache could not make swap room ({e})", flush=True)
+                            self.vision_no_shrink_said = True
+                try:
+                    wake_ms = v.wake()
+                except RuntimeError as e:
+                    if shrunk and "GPU memory" in str(e) and hasattr(self.engine, "vram") and self.loaded():
+                        v.swap_mib += 256
+                        _shrink_for_vision((self._engine_reserve() or 0) + v.swap_mib)
+                        if not v.alive():
+                            v.restart()
+                        wake_ms = v.wake()
+                    else:
+                        raise EngineDied(f"the image encoder could not wake: {e}") from e
+            yield
+        finally:
+            if getattr(v, "swap_supported", False) and not getattr(v, "on_cpu", False):
+                v.sleep()
+            if shrunk and hasattr(self.engine, "vram") and self.loaded():
+                try:
+                    out = self.engine.vram(self._engine_reserve())
+                    print(
+                        f"[strata] images: vision weights swapped in ({wake_ms:.0f} ms) and out of VRAM; "
+                        f"expert cache restored ({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB)",
+                        flush=True,
+                    )
+                except ValueError as e:
+                    print(f"[strata] images: expert cache did not grow back ({e})", flush=True)
 
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
@@ -5524,10 +5717,25 @@ class Service:
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
             print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+            restart_shrunk = False
+            if (getattr(self.vision, "swap_vram", False) and self.loaded()
+                    and hasattr(self.engine, "vram") and not self.vision_no_shrink):
+                try:
+                    self.engine.vram((self._engine_reserve() or 0) + self.vision.swap_mib)
+                    restart_shrunk = True
+                    time.sleep(0.1)
+                except ValueError as e:
+                    self.vision_no_shrink = "--vram-elastic" in str(e)
             try:
                 self.vision.restart()
             except Exception as e:
                 raise EngineDied(f"the vision encoder failed to start: {e}") from e
+            finally:
+                if restart_shrunk and self.loaded() and hasattr(self.engine, "vram"):
+                    try:
+                        self.engine.vram(self._engine_reserve())
+                    except ValueError:
+                        pass
             vision_started = True
         if self.loaded():
             return
@@ -5550,6 +5758,9 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
+        dc = getattr(self, "disk_cache", None)
+        if dc is not None and dc.enabled:
+            dc.prune_incompatible(getattr(self.engine, "info", None))
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
@@ -5698,6 +5909,8 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
+            if self.disk_cache is not None:
+                self.disk_cache.on_unload_locked(self)
             self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
@@ -5935,6 +6148,7 @@ class Service:
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "disk_cache": self.disk_cache.metrics_view() if self.disk_cache is not None else None,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
@@ -6146,8 +6360,9 @@ class Service:
                                     # Begin retention in FIFO order without holding the encoder lock between phases.
                                     retained.enter_context(self.vision.retain_cache())
                                     retained = None
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                need_gpu = not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
+                                with self._vision_swap_scope(active=need_gpu):
+                                    self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -6275,13 +6490,13 @@ class Service:
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up()
-                try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
+                need_gpu = not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images))
+                with self._vision_swap_scope(active=need_gpu):
+                    try:
+                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                   else [self.vision.encode(src) for src in images])
+                    finally:
+                        self.last_image_at = time.time()
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -6510,6 +6725,8 @@ class Service:
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
+                if s.get("phase") == "reading the prompt":
+                    s["phase"] = "generating"
             (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
@@ -6608,6 +6825,12 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        if self.ban_cjk_bias:
+            if getattr(self.engine, "info", {}).get("logit_bias") == 1 and not getattr(self.engine, "split_engine", False):
+                sampling = {**(sampling or {}), "logit_bias": bias_api.merge_biases(self.ban_cjk_bias, (sampling or {}).get("logit_bias"))}
+            elif not self._ban_cjk_warned:
+                self._ban_cjk_warned = True
+                print("[strata] WARNING: ban_cjk is enabled but this engine does not report logit_bias=1; CJK mask skipped", flush=True)
         if self.loop_direct_t1 and not thinking and not req_explicit_loop_passes:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
@@ -6691,7 +6914,12 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
-        nf_retried = False                              # #879: the request was sent again after non-finite logits
+        nf_retried, nonfinite = False, False            # #879: the request was sent again after non-finite logits
+        dc_started, dc_ran = False, False
+        dc_skip = isinstance(sampling, dict) and (
+            sampling.get("strata_checkpoint") is False or sampling.get("cache_prompt") is False
+        )
+        prompt, seg = list(ids), []
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
@@ -6794,6 +7022,19 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        if self.disk_cache is not None:
+                            with self.status_lock:
+                                st.update(busy=True, phase="checking disk cache")
+                            dc_can_cache = (
+                                not dc_skip
+                                and (not emb or bool(img_keys))
+                                and not hy4_images
+                                and not inkling_images
+                            )
+                            if not dc_can_cache:
+                                self.disk_cache.before_multimodal(self)
+                            else:
+                                self.disk_cache.before_generate(self, ids, img_keys=img_keys if emb else None)
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -6837,6 +7078,7 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                        dc_started = True
                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
@@ -7162,6 +7404,7 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                    dc_ran = True
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -7185,6 +7428,25 @@ class Service:
                     finish = "disconnect"
                     raise
                 finally:
+                    if not par and self.disk_cache is not None:
+                        dc_can_cache = (
+                            not dc_skip
+                            and (not emb or bool(img_keys))
+                            and not hy4_images
+                            and not inkling_images
+                        )
+                        if not dc_can_cache:
+                            if dc_started:
+                                self.disk_cache.invalidate_live()
+                        elif dc_started and not timed_out and not admission_rejected:
+                            _dc_ok = (dc_ran and finish in ("stop", "length") and not nonfinite
+                                      and not cancel.is_set() and self.loaded())
+                            self.disk_cache.after_generate(
+                                self, list(prompt) + list(seg), ok=_dc_ok, prompt_len=len(ids),
+                                img_keys=img_keys if emb else None,
+                            )
+                        elif not self.loaded():
+                            self.disk_cache.invalidate_live()
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
@@ -8363,6 +8625,11 @@ def make_handler(svc: Service):
                                records if request_id else {"requests": records, "retention": 100, "persistent": False,
                                                           "loaded": svc.loaded(), "auto_load": hasattr(svc.engine, "restart")})
                 return
+            if path == "/api/profiles":
+                if self._authorized():
+                    cur = svc.active_profile or (Path(svc.config_path).stem if svc.config_path else None)
+                    self._json(200, {"active": cur, "profiles": list_launch_profiles(svc.config_path, svc.active_profile)})
+                return
             if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                 if self._authorized():
                     try:
@@ -8400,7 +8667,7 @@ def make_handler(svc: Service):
                                  "family": svc.family,
                                  "images": svc.has_vision(), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "loading": svc.loading_state(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -8517,6 +8784,64 @@ def make_handler(svc: Service):
                 return
             if path == "/config":
                 self._config_post()
+                return
+            if path == "/switch-model":
+                if not self._own_page("the model can be switched"):
+                    return
+                raw = self._body()
+                if raw is None:
+                    return
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                except (UnicodeDecodeError, ValueError):
+                    req = None
+                if not isinstance(req, dict) or not isinstance(req.get("profile"), str) or not req["profile"].strip():
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "profile name is required"}})
+                    return
+                profile_name = req["profile"].strip()
+                if svc.active_profile is not None:
+                    # Unified single-file config.json mode: switch profile and persist as default_profile
+                    avail = {p["name"] for p in list_launch_profiles(svc.config_path, svc.active_profile)}
+                    if profile_name not in avail:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": f"unknown profile: {profile_name}"}})
+                        return
+                    if profile_name == svc.active_profile:
+                        self._json(200, {"status": "unchanged", "profile": profile_name})
+                        return
+                    try:
+                        r = svc.unload()
+                    except EngineStuck as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    if r == "busy":
+                        self._json(409, {"status": "busy", "error": {"type": "server_error", "message": "model is busy"}})
+                        return
+                    try:
+                        persist_default_profile(svc.config_path, profile_name)
+                    except OSError as e:
+                        print(f"[strata] warning: could not persist default_profile: {e}", flush=True)
+                    svc.switch_profile = profile_name
+                    svc._switch_ev.set()
+                    self._json(200, {"status": "switching", "profile": profile_name})
+                    return
+                target = resolve_launch_profile(svc.config_path, profile_name)
+                if target is None:
+                    self._json(404, {"error": {"type": "invalid_request_error", "message": f"unknown profile: {profile_name}"}})
+                    return
+                if svc.config_path and target.resolve() == Path(svc.config_path).resolve():
+                    self._json(200, {"status": "unchanged", "profile": target.stem})
+                    return
+                try:
+                    r = svc.unload()
+                except EngineStuck as e:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if r == "busy":
+                    self._json(409, {"status": "busy", "error": {"type": "server_error", "message": "model is busy"}})
+                    return
+                svc.switch_target = target
+                svc._switch_ev.set()
+                self._json(200, {"status": "switching", "profile": target.stem})
                 return
             if path in ("/unload", "/load") and not self._control_body():
                 return
@@ -8773,7 +9098,9 @@ def make_handler(svc: Service):
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded()}
+                     "is_sleeping": not svc.loaded(),
+                     "ban_cjk": bool(svc.ban_cjk_bias),
+                     "ban_non_latin": svc.ban_script_mode == "non_latin"}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
@@ -9843,6 +10170,11 @@ def apply_vision_defaults(cfg: dict) -> dict:
     A config that says "vram_elastic" itself, and AMD (no shrinking expert cache on HIP), keep the room in the reserve as before: the reserve
     setup writes for a GPU reader that stays on the card (700 MiB, or none) becomes VISION_RESERVE_MIB; a reserve the person or the app chose
     (any other number) is kept."""
+    vis = cfg.get("vision")
+    if isinstance(vis, dict) and vis.get("gpu") is True and vis.get("swap_vram") is True:
+        if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
+            cfg = {**cfg, "vram_elastic": True}
+        return cfg
     if not vision_on_demand_by_default(cfg):
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}
@@ -10058,6 +10390,176 @@ def thinking_level_line(config_effort: str | None, inkling: bool, source: str | 
     return None
 
 
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def resolve_unified_config(raw_cfg: dict, profile_arg: str | None = None) -> tuple[dict, str | None]:
+    """If `raw_cfg` is a unified multi-profile config (`{"defaults": ..., "profiles": {...}}`),
+    merge `defaults` + `profiles[selected]` (deep-merging `sampling` and `env`) and return `(merged, selected)`.
+    Otherwise return `(raw_cfg, None)` unchanged for single-profile configs."""
+    profiles = raw_cfg.get("profiles")
+    if not isinstance(profiles, dict):
+        return raw_cfg, None
+    if not profiles:
+        raise SystemExit('[strata] unified config has an empty "profiles" map')
+    chosen = profile_arg or raw_cfg.get("default_profile") or next(iter(profiles))
+    if not isinstance(chosen, str) or chosen not in profiles:
+        avail = ", ".join(sorted(profiles))
+        raise SystemExit(f"[strata] unknown profile {chosen!r} in config (available: {avail})")
+    prof = profiles[chosen]
+    if not isinstance(prof, dict):
+        raise SystemExit(f"[strata] profile {chosen!r} must be a JSON object")
+    defaults = raw_cfg.get("defaults")
+    if not isinstance(defaults, dict):
+        defaults = {}
+    merged = dict(defaults)
+    for k, v in prof.items():
+        if k in ("sampling", "env") and isinstance(merged.get(k), dict) and isinstance(v, dict):
+            merged[k] = {**merged[k], **v}
+        else:
+            merged[k] = v
+    return merged, chosen
+
+
+def persist_default_profile(config_path: str | Path | None, profile_name: str) -> None:
+    """Atomically update `default_profile` inside a unified config.json (preserving 0600 permissions)."""
+    if not config_path:
+        return
+    p = Path(config_path)
+    data = json.loads(p.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+        return
+    data["default_profile"] = profile_name
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(p)
+
+
+def argv_with_profile(argv: list[str], new_profile: str) -> list[str]:
+    """Return argv with --profile updated to new_profile (or appended if absent)."""
+    out: list[str] = []
+    i = 0
+    replaced = False
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--profile" and i + 1 < len(argv):
+            out += ["--profile", new_profile]
+            replaced = True
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            out.append(f"--profile={new_profile}")
+            replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out += ["--profile", new_profile]
+    return out
+
+
+def list_launch_profiles(config_path: str | Path | None, active_profile: str | None = None) -> list[dict]:
+    """List profiles from a unified config.json (`profiles` map), or sibling launch JSONs in legacy mode."""
+    if not config_path:
+        return []
+    cur = Path(config_path)
+    if cur.is_file():
+        try:
+            raw = json.loads(cur.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict) and isinstance(raw.get("profiles"), dict):
+                out: list[dict] = []
+                for name, pdata in sorted(raw["profiles"].items()):
+                    if not isinstance(pdata, dict):
+                        continue
+                    out.append({
+                        "name": name,
+                        "model": str(pdata.get("model_name") or name),
+                        "active": name == active_profile,
+                    })
+                return out
+        except (OSError, ValueError):
+            pass
+    parent = cur.parent
+    if not parent.is_dir():
+        return []
+    try:
+        cur_resolved = cur.resolve()
+    except OSError:
+        cur_resolved = cur
+    out: list[dict] = []
+    for p in sorted(parent.glob("*.json")):
+        if p.name.endswith(".tune.json") or not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or ("args" not in data and "exe" not in data):
+            continue
+        try:
+            active = p.resolve() == cur_resolved
+        except OSError:
+            active = p == cur
+        out.append({
+            "name": p.stem,
+            "model": str(data.get("model_name") or p.stem),
+            "active": active,
+        })
+    return out
+
+
+def resolve_launch_profile(config_path: str | Path | None, profile_name: str) -> Path | None:
+    """Resolve a profile stem safely inside config_path's directory."""
+    if not config_path or not isinstance(profile_name, str):
+        return None
+    if not _PROFILE_NAME_RE.fullmatch(profile_name) or ".." in profile_name or profile_name.endswith(".tune"):
+        return None
+    parent = Path(config_path).parent
+    if not parent.is_dir():
+        return None
+    cand = parent / f"{profile_name}.json"
+    try:
+        cand_resolved = cand.resolve()
+        parent_resolved = parent.resolve()
+        if cand_resolved.parent != parent_resolved or not cand_resolved.is_file():
+            return None
+        data = json.loads(cand_resolved.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or ("args" not in data and "exe" not in data):
+        return None
+    return cand_resolved
+
+
+def argv_with_config(argv: list[str], new_config: str) -> list[str]:
+    """Return argv with --config updated to new_config."""
+    out: list[str] = []
+    replaced = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--config" and i + 1 < len(argv):
+            out.extend(["--config", new_config])
+            replaced = True
+            i += 2
+            continue
+        if tok.startswith("--config="):
+            out.append(f"--config={new_config}")
+            replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out.extend(["--config", new_config])
+    return out
+
+
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
@@ -10078,6 +10580,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
+    ap.add_argument("--profile", default=None, help="profile name inside a unified config.json (defaults to default_profile)")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
@@ -10093,7 +10596,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--ready-file", help="write a JSON instance record once the API is bound and model state is known")
     ap.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--shutdown-timeout", type=float, default=None,
@@ -10131,6 +10634,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
+    ap.add_argument("--bg-load", action="store_true", help="bind HTTP/WebUI immediately and load the engine in the background (keeps WebUI alive on load errors)")
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
@@ -10149,6 +10653,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
+    ap.add_argument("--disk-cache-path", default=None, metavar="DIR",
+                    help="automatic disk session cache directory for single-slot /v1/* conversations "
+                         "(also \"disk_cache_path\" in the config; empty disables)")
+    ap.add_argument("--disk-cache-gib", type=float, default=None, metavar="GIB",
+                    help="max disk space in GiB for --disk-cache-path LRU eviction "
+                         "(also \"disk_cache_gib\" in the config; default 64, 0 disables)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -10161,6 +10671,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="looped adapter (opt-in): automatically run non-thinking requests (enable_thinking=false) with "
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
+    ap.add_argument("--ban-cjk", action="store_true",
+                    help="mask CJK/Hiragana/Katakana/Hangul/fullwidth vocabulary tokens to -inf at decode time "
+                         "(also \"ban_cjk\": true in the config or $STRATA_BAN_CJK=1)")
+    ap.add_argument("--ban-non-latin", action="store_true",
+                    help="mask all non-Latin script tokens (CJK, Cyrillic, Arabic, Hebrew, Indic, Thai, etc.) to -inf "
+                         "while preserving Latin accents, Greek math symbols, and emoji "
+                         "(also \"ban_non_latin\": true in the config or $STRATA_BAN_NON_LATIN=1)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -10200,6 +10717,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if hip_card_repair.repair_at_start(a.config, cfg):
             config_bytes = Path(a.config).read_bytes()
             cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
+    active_profile = None
+    if cfg:
+        cfg, active_profile = resolve_unified_config(cfg, a.profile)
+        strata_home = os.environ.get("STRATA_HOME") or str(Path.home() / ".strata")
+        def _expand_strata_home(obj):
+            if isinstance(obj, str):
+                return obj.replace("${STRATA_HOME}", strata_home).replace("$STRATA_HOME", strata_home)
+            if isinstance(obj, list):
+                return [_expand_strata_home(x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _expand_strata_home(v) for k, v in obj.items()}
+            return obj
+        cfg = _expand_strata_home(cfg)
+        if active_profile:
+            print(f"[strata] unified config: profile {active_profile!r} (from {a.config})", flush=True)
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
@@ -10257,18 +10789,34 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
+    a.port = a.port if a.port is not None else (int(cfg["port"]) if cfg.get("port") is not None else 8095)
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \
             any((x == "--api-key" and i + 1 < len(supplied_args) and not supplied_args[i + 1].strip()) or
                 x.strip() == "--api-key=" for i, x in enumerate(supplied_args)):
         print("[strata] an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
         return 2
-    raw_key = a.api_key or cfg.get("api_key", "")
+    cfg_raw_key = cfg.get("api_key", "")
+    if cfg_raw_key and not explicit_no_key(cfg_raw_key):
+        # Fork security policy: plaintext api_key in config files is forbidden; only sha256 hashes are accepted.
+        bad_plain = [k for k in key_list(api_key_of(cfg_raw_key)) if not is_key_hash(k)]
+        if bad_plain:
+            print('[strata] plaintext "api_key" in config is forbidden in this fork; '
+                  'use "api_key_hashes": ["sha256:..."] (run "strata-ctl keygen") or $STRATA_API_KEY', file=sys.stderr)
+            return 2
+    cfg_hashes = cfg.get("api_key_hashes")
+    if cfg_hashes is not None:
+        if not isinstance(cfg_hashes, list) or not all(isinstance(h, str) and is_key_hash(h) for h in cfg_hashes):
+            print('[strata] config "api_key_hashes" must be a list of "sha256:<64 hex>" strings', file=sys.stderr)
+            return 2
+    raw_key = a.api_key or cfg_hashes or cfg_raw_key
     no_key_chosen = bool(getattr(a, "no_api_key", False)) or explicit_no_key(raw_key)
     if explicit_no_key(raw_key):
         raw_key = ""
     try:
         preflight_api_key = api_key_of(raw_key)
+        if preflight_api_key:
+            preflight_api_key = [hash_api_key(k) for k in key_list(preflight_api_key)]
     except ValueError as e:
         print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
         return 2
@@ -10419,12 +10967,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
+        bg_load = bool(getattr(a, "bg_load", False) or os.environ.get("STRATA_BG_LOAD", "").strip().lower() in ("1", "true", "yes")) and not lazy and not groups and not split
         if groups:
             engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
         elif split:
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy or bg_load, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -10613,6 +11162,25 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
+    raw_dc_path = a.disk_cache_path if a.disk_cache_path is not None else cfg.get("disk_cache_path")
+    raw_dc_gib = a.disk_cache_gib if a.disk_cache_gib is not None else cfg.get("disk_cache_gib")
+    try:
+        from serve.disk_cache import DiskSessionCache
+        svc.disk_cache = DiskSessionCache.from_config(
+            raw_dc_path, raw_dc_gib,
+            cwd=None if a.disk_cache_path is not None else cfg.get("cwd"),
+            refused_type=SessionRefused,
+        )
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
+    if svc.disk_cache.enabled:
+        if svc.loaded():
+            svc.disk_cache.prune_incompatible(getattr(engine, "info", None))
+        print(f"[strata] disk session cache on: {svc.disk_cache.dir} "
+              f"(budget {svc.disk_cache.budget_bytes / (1 << 30):g} GiB, "
+              f"{len(svc.disk_cache.entries)} saved session(s) indexed)", flush=True)
+    elif "disk_cache_path" in cfg and isinstance(raw_dc_path, str) and not raw_dc_path.strip():
+        print("[strata] disk session cache: off (set \"disk_cache_path\" in the config to enable)", flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
@@ -10640,6 +11208,26 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.loop_direct_t1 and int((getattr(engine, "info", None) or {}).get("loop_passes") or 0) >= 2:
         print("[strata] loop_direct_t1: non-thinking requests (enable_thinking=false) run stock single-pass "
               "(loop_passes=1) unless overridden", flush=True)
+    cfg_ban_cjk = cfg.get("ban_cjk")
+    if cfg_ban_cjk is not None and not isinstance(cfg_ban_cjk, bool):
+        raise SystemExit(f'[strata] config "ban_cjk" must be true or false, not {cfg_ban_cjk!r}')
+    cfg_ban_nl = cfg.get("ban_non_latin")
+    if cfg_ban_nl is not None and not isinstance(cfg_ban_nl, bool):
+        raise SystemExit(f'[strata] config "ban_non_latin" must be true or false, not {cfg_ban_nl!r}')
+    env_ban_cjk = os.environ.get("STRATA_BAN_CJK", "").strip().lower() in ("1", "true", "yes", "on")
+    env_ban_nl = os.environ.get("STRATA_BAN_NON_LATIN", "").strip().lower() in ("1", "true", "yes", "on")
+    if a.ban_non_latin or cfg_ban_nl is True or env_ban_nl:
+        t_cjk = time.monotonic()
+        svc.ban_cjk_bias = bias_api.build_non_latin_ban(tok)
+        svc.ban_script_mode = "non_latin"
+        print(f"[strata] ban_non_latin: masking {len(svc.ban_cjk_bias)} non-Latin tokens to -inf "
+              f"(vocab {len(getattr(tok, 'tokens', ()))}, {time.monotonic() - t_cjk:.2f}s)", flush=True)
+    elif a.ban_cjk or cfg_ban_cjk is True or env_ban_cjk:
+        t_cjk = time.monotonic()
+        svc.ban_cjk_bias = bias_api.build_cjk_ban(tok)
+        svc.ban_script_mode = "cjk"
+        print(f"[strata] ban_cjk: masking {len(svc.ban_cjk_bias)} CJK tokens to -inf "
+              f"(vocab {len(getattr(tok, 'tokens', ()))}, {time.monotonic() - t_cjk:.2f}s)", flush=True)
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True
         try:
@@ -10688,7 +11276,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                      else None)
     svc.backend = telemetry_backend
     if a.config:
-        svc.config_path = a.config                      # #564: the web page's Settings view
+        svc.config_path = a.config
+    svc.active_profile = active_profile                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4)   # #4933: one unknown key no longer clears the rest
@@ -10708,6 +11297,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
+    if a.engine == "strata" and locals().get("bg_load"):
+        def _bg_start_engine() -> None:
+            svc._bg_load_started = time.monotonic()
+            svc.last_start_error = None
+            print(f"[strata] WebUI bound on {a.host}:{bound_port}; loading engine in background ...", flush=True)
+            try:
+                engine.restart(tries=1)
+                warn_tight_ram(engine.info.get("arena_mib"))
+                print(f"[strata] background engine load READY (profile={active_profile!r})", flush=True)
+            except (EngineDied, RuntimeError, OSError) as exc:
+                svc.last_start_error = str(exc)
+                print(f"[strata] engine failed to start (WebUI kept alive for debugging/switching): {exc}", file=sys.stderr, flush=True)
+        threading.Thread(target=_bg_start_engine, name="strata-bg-load", daemon=True).start()
     svc.start_idle_unload()
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
@@ -10756,8 +11358,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 return 6                                # the finally below closes everything once
         if event_sink is not None:
             notify_lifecycle("ready", record)
-        while True:
-            time.sleep(1)                               # Windows never delivers Ctrl+C to an untimed Event.wait()
+        while not svc._switch_ev.wait(1):               # Windows never delivers Ctrl+C to an untimed Event.wait()
+            pass
     except KeyboardInterrupt:
         interrupted = True
         notify_lifecycle("stopping", {"reason": termination, "instance_id": svc.instance_id})
@@ -10782,7 +11384,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        closers = [httpd.shutdown, httpd.server_close,
+                   (lambda: svc.disk_cache.close(svc)) if svc.disk_cache is not None else None,
+                   getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):
@@ -10802,6 +11406,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             finished.set()
         if interrupted:
             print("[strata] stopped", flush=True)
+    if (svc.switch_target is not None or svc.switch_profile is not None) and not interrupted:
+        if attestation_key is not None:
+            os.environ["STRATA_OWNER_ATTEST_KEY"] = attestation_key
+        if a.owner_fd is not None:
+            try:
+                os.set_inheritable(a.owner_fd, True)
+            except OSError:
+                pass
+        if svc.switch_profile is not None:
+            new_argv = argv_with_profile(sys.argv[1:], svc.switch_profile)
+            print(f"[strata] switching profile -> {svc.switch_profile} (saved as default_profile) ...", flush=True)
+        else:
+            new_argv = argv_with_config(sys.argv[1:], str(svc.switch_target))
+            print(f"[strata] switching model -> {svc.switch_target.stem} ...", flush=True)
+        os.execv(sys.executable, [sys.executable, "-m", "serve.server", *new_argv])
     exit_code = (8 if not drained else
                  interrupt_exit_code if interrupted and termination == "sigint" else 0)
     notify_lifecycle("stopped", {"instance_id": svc.instance_id, "reason": termination if interrupted else "normal",

@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
@@ -1169,7 +1170,7 @@ bool dense_f32_on() {
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
-    if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+    if (N == 2560 && (K == 6144 || K == 4096)) return 512;
     return 0;
 }
 #endif
@@ -1795,6 +1796,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
+    if ((ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14) && (ldx == 0 || ldx == K) && T >= 64 && scratch_ != nullptr) {
+        if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+        if (strata::kernels::dense_dp4a_prefill(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta,
+                                                scratch_, (size_t) scratch_elems_ * sizeof(uint16_t), stream_)) {
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            return;
+        }
+    }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     if ((ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
@@ -2269,6 +2278,23 @@ bool Gemm::w16_bf16_cached(const void* p1, const void* p2, const void* p3) const
     return has_one(p1) && has_one(p2) && has_one(p3);
 #else
     (void) p1; (void) p2; (void) p3;
+    return false;
+#endif
+}
+
+bool Gemm::hc_q8_dp4a(const uint16_t* X, const void* W_q8, float* Y, int64_t T, int64_t N, int64_t K, bool x_bf16) {
+#if !defined(__HIPCC__)
+    // Only beneficial when K is large enough (e.g., hc_down K=10240 -> 1.77x faster); tiny K=320 (hc_up) is faster in cuBLAS.
+    if (T < 64 || K < 1024 || W_q8 == nullptr || scratch_ == nullptr) return false;
+    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+    if (strata::kernels::dense_dp4a_prefill(X, 8 /* Q8_0 */, W_q8, Y, T, N, K, 0, 0.0f,
+                                            scratch_, (size_t) scratch_elems_ * sizeof(uint16_t), stream_, x_bf16)) {
+        if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        return true;
+    }
+    return false;
+#else
+    (void) X; (void) W_q8; (void) Y; (void) T; (void) N; (void) K; (void) x_bf16;
     return false;
 #endif
 }

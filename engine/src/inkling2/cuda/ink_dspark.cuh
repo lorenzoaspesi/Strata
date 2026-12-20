@@ -204,6 +204,178 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn(
     }
 }
 
+// Fused Split-K GQA x B=8 DSpark Block Attention (reads ctx_k/v ONCE for all 3 Q heads x all 8 block tokens -> 24x less PCIe!)
+// Supports both FP16 (VRAM) and FP8 E4M3 (host-mapped) context KV; outputs into runner's part_m/part_l/part_o for k_ink_flash_gqa_merge!
+// Grid: (8 KV heads, kInkAttnSplits=8), Block: 256 threads (8 warps, warp b = 0..7 owns block token b x all 3 Q heads!)
+__global__ void __launch_bounds__(256) k_dspark_block_attn_splitk(
+    const float* __restrict__ q,            // [8, 24, 128]
+    const float* __restrict__ kd,           // [8, 8, 128]
+    const float* __restrict__ vd,           // [8, 8, 128]
+    const __half* __restrict__ ctx_k16,     // [cap, 8, 128] (when !is_fp8)
+    const __half* __restrict__ ctx_v16,
+    const uint8_t* __restrict__ ctx_k8,     // [cap, 8, 128] (when is_fp8)
+    const uint8_t* __restrict__ ctx_v8,
+    const float* __restrict__ ctx_ksc,      // [cap, 8] (when is_fp8)
+    const float* __restrict__ ctx_vsc,
+    bool is_fp8,
+    const int32_t* __restrict__ apos_ptr,   // [1]
+    bool is_swa,
+    int swa_win,                            // 1025
+    float* __restrict__ part_m,             // [8, 24, kInkAttnSplits]
+    float* __restrict__ part_l,             // [8, 24, kInkAttnSplits]
+    float* __restrict__ part_o) {           // [8, 24, kInkAttnSplits, 128]
+    const int kh = blockIdx.x;  // 0..7
+    const int sp = blockIdx.y;  // 0..kInkAttnSplits-1
+    if (kh >= kInkKVHeads || sp >= kInkAttnSplits) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;  // 0..7 == block token b!
+    const int lane = tid & 31;  // 0..31 -> dims 4*lane .. 4*lane+3
+    const int b    = warp;
+    const int h0   = 3 * kh;
+    const float scale = 0.08838834764831845f;
+
+    const float4 qv0 = *(const float4*)(q + ((size_t)b * kInkHeads + h0 + 0) * kInkHeadDim + lane * 4);
+    const float4 qv1 = *(const float4*)(q + ((size_t)b * kInkHeads + h0 + 1) * kInkHeadDim + lane * 4);
+    const float4 qv2 = *(const float4*)(q + ((size_t)b * kInkHeads + h0 + 2) * kInkHeadDim + lane * 4);
+
+    const int apos = *apos_ptr;
+    const int c0 = is_swa ? max(0, apos - swa_win + 1) : 0;
+    const int clen = max(0, apos - c0);
+    const int per_sp = (clen + kInkAttnSplits - 1) / kInkAttnSplits;
+    const int s_beg = c0 + sp * per_sp;
+    const int s_end = min(apos, s_beg + per_sp);
+
+    float mw[3] = { -1e30f, -1e30f, -1e30f };
+    float lw[3] = { 0.0f, 0.0f, 0.0f };
+    float a[3][4] = {};
+
+    auto attend3 = [&](float4 kv4, float4 vv4) {
+        const float sc[3] = {
+            warp_sum(qv0.x * kv4.x + qv0.y * kv4.y + qv0.z * kv4.z + qv0.w * kv4.w) * scale,
+            warp_sum(qv1.x * kv4.x + qv1.y * kv4.y + qv1.z * kv4.z + qv1.w * kv4.w) * scale,
+            warp_sum(qv2.x * kv4.x + qv2.y * kv4.y + qv2.z * kv4.z + qv2.w * kv4.w) * scale
+        };
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const float mn = fmaxf(mw[r], sc[r]);
+            const float al = __expf(mw[r] - mn);
+            const float p  = __expf(sc[r] - mn);
+            lw[r] = lw[r] * al + p;
+            a[r][0] = a[r][0] * al + p * vv4.x;
+            a[r][1] = a[r][1] * al + p * vv4.y;
+            a[r][2] = a[r][2] * al + p * vv4.z;
+            a[r][3] = a[r][3] * al + p * vv4.w;
+            mw[r] = mn;
+        }
+    };
+
+    __shared__ float s_k[2][8][kInkHeadDim];
+    __shared__ float s_v[2][8][kInkHeadDim];
+
+    auto load_tile8 = [&](int k0, int buf) {
+        const int kp = k0 + warp;
+        if (kp < s_end) {
+            const size_t base = ((size_t)kp * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
+            float4 kv4, vv4;
+            if (!is_fp8) {
+                const uint2 k2 = *(const uint2*)(ctx_k16 + base);
+                const uint2 v2 = *(const uint2*)(ctx_v16 + base);
+                const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k2.x));
+                const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k2.y));
+                const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&v2.x));
+                const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&v2.y));
+                kv4 = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+                vv4 = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+            } else {
+                const size_t sidx = (size_t)kp * kInkKVHeads + kh;
+                const float sk = __shfl_sync(0xFFFFFFFFu, (lane == 0) ? ctx_ksc[sidx] : 0.0f, 0);
+                const float sv = __shfl_sync(0xFFFFFFFFu, (lane == 0) ? ctx_vsc[sidx] : 0.0f, 0);
+                const uint32_t k4 = *(const uint32_t*)(ctx_k8 + base);
+                const uint32_t v4 = *(const uint32_t*)(ctx_v8 + base);
+                const float2 kf0 = e4m3x2_to_f32x2((uint16_t)(k4 & 0xFFFFu));
+                const float2 kf1 = e4m3x2_to_f32x2((uint16_t)(k4 >> 16));
+                const float2 vf0 = e4m3x2_to_f32x2((uint16_t)(v4 & 0xFFFFu));
+                const float2 vf1 = e4m3x2_to_f32x2((uint16_t)(v4 >> 16));
+                kv4 = make_float4(kf0.x * sk, kf0.y * sk, kf1.x * sk, kf1.y * sk);
+                vv4 = make_float4(vf0.x * sv, vf0.y * sv, vf1.x * sv, vf1.y * sv);
+            }
+            *(float4*)(&s_k[buf][warp][lane * 4]) = kv4;
+            *(float4*)(&s_v[buf][warp][lane * 4]) = vv4;
+        }
+    };
+
+    if (s_beg < s_end) {
+        load_tile8(s_beg, 0);
+        __syncthreads();
+    }
+    int cur = 0;
+    for (int k0 = s_beg; k0 < s_end; k0 += 8) {
+        const int kt = min(8, s_end - k0);
+        const int nxt = 1 - cur;
+        const int k_next = k0 + 8;
+        // Issue next 8-token PCIe/VRAM fetch into registers BEFORE computing current tile!
+        uint32_t k4_n = 0, v4_n = 0;
+        uint2 k2_n = {0, 0}, v2_n = {0, 0};
+        float sk_n = 0.0f, sv_n = 0.0f;
+        const int kp_n = k_next + warp;
+        const bool has_next = (kp_n < s_end);
+        if (has_next) {
+            const size_t base = ((size_t)kp_n * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
+            if (!is_fp8) {
+                k2_n = *(const uint2*)(ctx_k16 + base);
+                v2_n = *(const uint2*)(ctx_v16 + base);
+            } else {
+                const size_t sidx = (size_t)kp_n * kInkKVHeads + kh;
+                sk_n = __shfl_sync(0xFFFFFFFFu, (lane == 0) ? ctx_ksc[sidx] : 0.0f, 0);
+                sv_n = __shfl_sync(0xFFFFFFFFu, (lane == 0) ? ctx_vsc[sidx] : 0.0f, 0);
+                k4_n = *(const uint32_t*)(ctx_k8 + base);
+                v4_n = *(const uint32_t*)(ctx_v8 + base);
+            }
+        }
+        for (int t = 0; t < kt; ++t) {
+            attend3(*(const float4*)(&s_k[cur][t][lane * 4]), *(const float4*)(&s_v[cur][t][lane * 4]));
+        }
+        if (has_next) {
+            float4 kv4, vv4;
+            if (!is_fp8) {
+                const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k2_n.x));
+                const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k2_n.y));
+                const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&v2_n.x));
+                const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&v2_n.y));
+                kv4 = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+                vv4 = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+            } else {
+                const float2 kf0 = e4m3x2_to_f32x2((uint16_t)(k4_n & 0xFFFFu));
+                const float2 kf1 = e4m3x2_to_f32x2((uint16_t)(k4_n >> 16));
+                const float2 vf0 = e4m3x2_to_f32x2((uint16_t)(v4_n & 0xFFFFu));
+                const float2 vf1 = e4m3x2_to_f32x2((uint16_t)(v4_n >> 16));
+                kv4 = make_float4(kf0.x * sk_n, kf0.y * sk_n, kf1.x * sk_n, kf1.y * sk_n);
+                vv4 = make_float4(vf0.x * sv_n, vf0.y * sv_n, vf1.x * sv_n, vf1.y * sv_n);
+            }
+            *(float4*)(&s_k[nxt][warp][lane * 4]) = kv4;
+            *(float4*)(&s_v[nxt][warp][lane * 4]) = vv4;
+        }
+        if (k_next < s_end) __syncthreads();
+        cur = nxt;
+    }
+
+    // Split 0 attends the 8 local draft block tokens kd/vd!
+    if (sp == 0) {
+        for (int j = 0; j < kInkDsparkBlock; ++j) {
+            const size_t base = ((size_t)j * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
+            attend3(*(const float4*)(kd + base), *(const float4*)(vd + base));
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const size_t idx_sp = ((size_t)b * kInkHeads + h0 + r) * kInkAttnSplits + sp;
+        if (lane == 0) { part_m[idx_sp] = mw[r]; part_l[idx_sp] = lw[r]; }
+        *(float4*)(part_o + idx_sp * kInkHeadDim + lane * 4) = make_float4(a[r][0], a[r][1], a[r][2], a[r][3]);
+    }
+}
+
 __global__ void __launch_bounds__(256) k_dspark_fill_mask(
     const float* __restrict__ mask_e,
     float* __restrict__ dst_cur,
@@ -693,6 +865,82 @@ __global__ void __launch_bounds__(256) k_dspark_score_cand_eval(
     }
 }
 
+constexpr int kInkMaxBeam = 4;
+
+// Ultra-fast 4-lane dp4a_i8 Batched S_K Candidate Scorer (reads each S_K unembed row ONCE across all nw<=4 beams!)
+// Grid: ((K_cand + 15) / 16), Block: 64 (16 candidate rows/CTA, 4 lanes/row = 1 lane per 64-elem subgroup).
+template <int FMT>
+__global__ void __launch_bounds__(64) k_dspark_score_cand_sk_dp4a_batch(
+    const uint8_t* __restrict__ unemb_raw,
+    const InkQ8_1_G64* __restrict__ corr_sk, // [nw, 36]
+    const int32_t* __restrict__ cand_ids,    // [K_cand]
+    const float* __restrict__ cand_base,     // [K_cand] (nullable)
+    int K_cand,
+    int nw,
+    float* __restrict__ cand_scores) {       // [nw, K_cand]
+    constexpr int SB = ink_sb_bytes(FMT);
+    constexpr float HALF = ink_sk_half(FMT);
+    constexpr bool HAS_HALF = (FMT != FMT_S8_K);
+    const int tid = threadIdx.x;
+    const int sub = tid >> 2;  // 0..15 candidate rows per CTA
+    const int g   = tid & 3;   // 0..3 subgroup
+    const int k   = blockIdx.x * 16 + sub;
+
+    __shared__ alignas(16) InkQ8_1_G64 s_xq[kInkMaxBeam][4];  // 1,280 B
+    float acc[kInkMaxBeam] = {};
+
+    const uint8_t* rptr = (k < K_cand) ? (unemb_raw + (size_t)cand_ids[k] * 9 * SB) : nullptr;
+    const int tot_u4 = nw * 20;
+
+    for (int s = 0; s < 9; ++s) {
+        for (int idx = tid; idx < tot_u4; idx += 64) {
+            const int b   = idx / 20;
+            const int rem = idx - b * 20;
+            const int gg  = rem / 5;
+            const int u4i = rem - gg * 5;
+            const uint4* src = reinterpret_cast<const uint4*>(&corr_sk[(size_t)b * (kInkHidden / 64) + s * 4 + gg]);
+            uint4* dst = reinterpret_cast<uint4*>(&s_xq[b][gg]);
+            dst[u4i] = src[u4i];
+        }
+        __syncthreads();
+
+        if (k < K_cand) {
+            const uint8_t* blk = rptr + (size_t)s * SB;
+            const float eff = f16_to_f32(ld16_u(blk)) * ((float)blk[2 + g] * (1.0f / 255.0f));
+            uint32_t w[16];
+            sk_unpack64_g_to_u32<FMT>(blk + 6, g, w);
+#pragma unroll
+            for (int b = 0; b < kInkMaxBeam; ++b) {
+                if (b < nw) {
+                    const InkQ8_1_G64& xb = s_xq[b][g];
+                    const int32_t isum = dp64_i8_smem(w, xb);
+                    if constexpr (HAS_HALF) {
+                        acc[b] = fmaf(eff, xb.d * (float)isum - HALF * xb.s, acc[b]);
+                    } else {
+                        acc[b] = fmaf(eff, xb.d * (float)isum, acc[b]);
+                    }
+                }
+            }
+        }
+        if (s < 8) __syncthreads();
+    }
+
+    if (k < K_cand) {
+        const float bv = cand_base ? cand_base[k] : 0.0f;
+#pragma unroll
+        for (int b = 0; b < kInkMaxBeam; ++b) {
+            if (b < nw) {
+                float v = acc[b];
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+                if (g == 0) {
+                    cand_scores[(size_t)b * K_cand + k] = kInkSoftcap * tanhf((bv + v) * (1.0f / kInkSoftcap));
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) k_dspark_top2_reduce(
     const float* __restrict__ cand_scores,
     const int32_t* __restrict__ cand_ids,
@@ -719,7 +967,6 @@ __global__ void __launch_bounds__(256) k_dspark_top2_reduce(
 // ============================================================================
 // True W=4 Multi-Branch On-GPU Markov Beam Tree Kernels (CUDA-Graph Capturable!)
 // ============================================================================
-constexpr int kInkMaxBeam = 4;
 constexpr int kInkBeamPoolCap = 64;
 
 __global__ void __launch_bounds__(256) k_dspark_beam_init(
@@ -1101,12 +1348,16 @@ struct InkDSpark {
     float last_deepest_logp = -1e30f;
     int K_cand = 256;  // reduced-vocab L2-cached candidate pool for Markov RNN
 
-    // Context KV cache for 3 DSpark layers (layers 0 & 2 = compact SWA-1025 rings; layer 1 = elastic global!) + compact f_rnn ring!
+    // Context KV cache for 3 DSpark layers (compact SWA rings or host-mapped FP8) + f_rnn
     int ctx_cap[3] = {0, 0, 0};
     int frnn_cap = 64;
-    __half* d_ctx_k[3] = {};
-    __half* d_ctx_v[3] = {};
-    float*  d_f_rnn = nullptr;  // [frnn_cap, 2304] (fixed < 5 MiB regardless of max_ctx!)
+    __half*  d_ctx_k[3] = {};
+    __half*  d_ctx_v[3] = {};
+    uint8_t* d_ctx_k8[3] = {};
+    uint8_t* d_ctx_v8[3] = {};
+    float*   d_ctx_ksc[3] = {};
+    float*   d_ctx_vsc[3] = {};
+    float*   d_f_rnn = nullptr;
 
     // Working buffers for Block-8 forward
     float *d_cur = nullptr, *d_h = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
@@ -1166,6 +1417,20 @@ struct InkDSpark {
     uint16_t* d_bf16_pool = nullptr;
     __half*   d_unembed_fp16 = nullptr;  // Optional FP16 unembed on V100 sm_70 (32GB) -> 0.67 ms TC screening!
     bool cache_is_fp16 = false;
+    bool ctx_is_host_mapped = false;
+    bool ctx_is_fp8 = false;
+    __half*  h_ctx_k[3] = {};
+    __half*  h_ctx_v[3] = {};
+    uint8_t* h_ctx_k8[3] = {};
+    uint8_t* h_ctx_v8[3] = {};
+    float*   h_ctx_ksc[3] = {};
+    float*   h_ctx_vsc[3] = {};
+    float*   h_f_rnn = nullptr;
+
+    static size_t ctx_vram_bytes(int ctx) noexcept {
+        return (size_t)ctx * (3ull * 2ull * kInkKVHeads * kInkHeadDim * sizeof(__half)
+                            + (size_t)kInkHidden * sizeof(float));
+    }
     bool ctx_is_host[3] = {false, false, false};
     // #6770: with the runner's global K/V in virtual memory (r.kv_vmm) the drafter's global context grows the same way: an address range for max_ctx, physical memory mapped as it grows, no copy
     bool ctx_vmm[3] = {false, false, false};
@@ -1303,38 +1568,6 @@ struct InkDSpark {
         const int glob_init = (init_glob_ctx > 0) ? std::min(max_ctx, std::max(256, init_glob_ctx)) : std::min(max_ctx, def_glob);
         frnn_cap = std::max(64, r.max_batch + 32);
 
-        // Pre-check free VRAM so DSpark NEVER crashes with CUDA error 2 (exit 3) on tight 4-16 GB GPUs!
-        // Shrink initial global DSpark KV cap (8192 -> 2048 -> 512) before giving up (#6633)!
-        int eff_glob_init = glob_init;
-        {
-            size_t vf = 0, vt = 0;
-            if (ink_cuda_mem_info(&vf, &vt) == cudaSuccess) {
-                auto calc_need = [&](int gcap) -> size_t {
-                    size_t kv_need = 0;
-                    for (int il = 0; il < 3; ++il) {
-                        const int c = (m.man.c.dspark_is_swa[il] != 0) ? swa_cap : gcap;
-                        kv_need += (size_t)c * kInkKVHeads * kInkHeadDim * 4;
-                    }
-                    const size_t fixed_ov = m.all_sf4_vram ? (20ull << 20) : (80ull << 20);
-                    return kv_need + (size_t)frnn_cap * kInkHidden * 4 + fixed_ov;
-                };
-                const size_t shrink_pad = m.all_sf4_vram ? (24ull << 20) : (96ull << 20);
-                const size_t min_pad    = m.all_sf4_vram ? (12ull << 20) : (64ull << 20);
-                if (vf < calc_need(eff_glob_init) + shrink_pad && eff_glob_init > 2048) {
-                    eff_glob_init = 2048;
-                }
-                if (vf < calc_need(eff_glob_init) + shrink_pad && eff_glob_init > 512) {
-                    eff_glob_init = 512;
-                }
-                const size_t base_need = calc_need(eff_glob_init);
-                if (vf < base_need + min_pad) {
-                    std::fprintf(stderr, "[InkCUDA] Skipping DSpark drafter: tight VRAM (%.0f MiB free < %.0f MiB needed)\n",
-                                 (double)vf / 1048576.0, (double)(base_need + min_pad) / 1048576.0);
-                    ready = false;
-                    return;
-                }
-            }
-        }
         // In C64 (max_slots >= 16) multi-slot mode, skip unused single-slot KV/logits buffers (~36 MiB VRAM saved for C64 KV prefetch!)
         if (ink_rtx5060ti_cfg(m.primary_gpu).c64_spec && r.max_slots >= 16 && m.all_sf4_vram) {
             d_ctx_tmp      = dalloc<float>((size_t)r.max_batch * kInkHidden);
@@ -1347,38 +1580,97 @@ struct InkDSpark {
             ready = multislot_ready;
             return;
         }
-        for (int il = 0; il < 3; ++il) {
-            const bool is_swa_l = (m.man.c.dspark_is_swa[il] != 0);
-            if (!is_swa_l && m.all_sf4_vram) {
-                const int hcap = std::min(max_ctx, 32768);
-                const size_t elems = (size_t)hcap * kInkKVHeads * kInkHeadDim;
-                if (InkCudaRunner::alloc_mapped_host<__half>(elems, h_ctx_k_raw[il], d_ctx_k[il]) &&
-                    InkCudaRunner::alloc_mapped_host<__half>(elems, h_ctx_v_raw[il], d_ctx_v[il])) {
-                    ctx_cap[il] = hcap;
-                    ctx_is_host[il] = true;
-                    continue;
-                }
-                if (h_ctx_k_raw[il]) { cudaFreeHost(h_ctx_k_raw[il]); h_ctx_k_raw[il] = nullptr; }
-                if (h_ctx_v_raw[il]) { cudaFreeHost(h_ctx_v_raw[il]); h_ctx_v_raw[il] = nullptr; }
-                d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
+
+        size_t vf_ctx = 0, vt_ctx = 0;
+        INK_CK(ink_cuda_mem_info(&vf_ctx, &vt_ctx));
+        const size_t need_ctx = ctx_vram_bytes(max_ctx);
+        // If VRAM is tight (e.g. 8/12 GB GPUs or long 256K context), place DSpark's context buffers in
+        // mapped pinned host RAM using FP8 E4M3 KV (0 MiB VRAM for context, halves PCIe bandwidth!).
+        if (!m.all_sf4_vram && vf_ctx < need_ctx + (320ull << 20)) {
+            ctx_is_host_mapped = true;
+            ctx_is_fp8 = true;
+            const size_t kv_bytes = (size_t)max_ctx * kInkKVHeads * kInkHeadDim;
+            const size_t sc_bytes = (size_t)max_ctx * kInkKVHeads * sizeof(float);
+            const size_t rnn_bytes = (size_t)frnn_cap * kInkHidden * sizeof(float);
+            for (int il = 0; il < 3; ++il) {
+                ctx_cap[il] = max_ctx;
+                INK_CK(cudaHostAlloc(&h_ctx_k8[il],  kv_bytes, cudaHostAllocMapped));
+                INK_CK(cudaHostAlloc(&h_ctx_v8[il],  kv_bytes, cudaHostAllocMapped));
+                INK_CK(cudaHostAlloc(&h_ctx_ksc[il], sc_bytes, cudaHostAllocMapped));
+                INK_CK(cudaHostAlloc(&h_ctx_vsc[il], sc_bytes, cudaHostAllocMapped));
+                INK_CK(cudaHostGetDevicePointer(&d_ctx_k8[il],  h_ctx_k8[il],  0));
+                INK_CK(cudaHostGetDevicePointer(&d_ctx_v8[il],  h_ctx_v8[il],  0));
+                INK_CK(cudaHostGetDevicePointer(&d_ctx_ksc[il], h_ctx_ksc[il], 0));
+                INK_CK(cudaHostGetDevicePointer(&d_ctx_vsc[il], h_ctx_vsc[il], 0));
             }
-            ctx_is_host[il] = false;
-            ctx_cap[il] = is_swa_l ? swa_cap : eff_glob_init;
-            if (!is_swa_l && r.kv_vmm && max_ctx > ctx_cap[il]) {
-                const uint64_t span = (uint64_t)std::max(max_ctx, r.kv_req_ctx) * kInkKVHeads * kInkHeadDim * sizeof(__half);
-                ctx_vmm[il] = ctx_vr_k[il].reserve(span) && ctx_vr_v[il].reserve(span) && ctx_vmm_map(il, ctx_cap[il]);
-                if (ctx_vmm[il]) {
-                    d_ctx_k[il] = reinterpret_cast<__half*>(ctx_vr_k[il].base());
-                    d_ctx_v[il] = reinterpret_cast<__half*>(ctx_vr_v[il].base());
-                    continue;
+            INK_CK(cudaHostAlloc(&h_f_rnn, rnn_bytes, cudaHostAllocMapped));
+            INK_CK(cudaHostGetDevicePointer(&d_f_rnn, h_f_rnn, 0));
+            const size_t host_tot = 3ull * (2 * kv_bytes + 2 * sc_bytes) + rnn_bytes;
+            std::fprintf(stderr, "[InkDSpark] Using mapped pinned host RAM (FP8 KV) for DSpark context (ctx=%d, %.0f MiB; %.0f MiB VRAM free)\n",
+                         max_ctx, (double)host_tot / (1024.0 * 1024.0), (double)vf_ctx / (1024.0 * 1024.0));
+        } else {
+            ctx_is_host_mapped = false;
+            ctx_is_fp8 = false;
+            int eff_glob_init = glob_init;
+            {
+                auto calc_need = [&](int gcap) -> size_t {
+                    size_t kv_need = 0;
+                    for (int il = 0; il < 3; ++il) {
+                        const int c = (m.man.c.dspark_is_swa[il] != 0) ? swa_cap : gcap;
+                        kv_need += (size_t)c * kInkKVHeads * kInkHeadDim * 4;
+                    }
+                    const size_t fixed_ov = m.all_sf4_vram ? (20ull << 20) : (80ull << 20);
+                    return kv_need + (size_t)frnn_cap * kInkHidden * 4 + fixed_ov;
+                };
+                const size_t shrink_pad = m.all_sf4_vram ? (24ull << 20) : (96ull << 20);
+                const size_t min_pad    = m.all_sf4_vram ? (12ull << 20) : (64ull << 20);
+                if (vf_ctx < calc_need(eff_glob_init) + shrink_pad && eff_glob_init > 2048) {
+                    eff_glob_init = 2048;
                 }
-                ctx_vr_k[il].release();
-                ctx_vr_v[il].release();
+                if (vf_ctx < calc_need(eff_glob_init) + shrink_pad && eff_glob_init > 512) {
+                    eff_glob_init = 512;
+                }
+                const size_t base_need = calc_need(eff_glob_init);
+                if (vf_ctx < base_need + min_pad) {
+                    std::fprintf(stderr, "[InkCUDA] Skipping DSpark drafter: tight VRAM (%.0f MiB free < %.0f MiB needed)\n",
+                                 (double)vf_ctx / 1048576.0, (double)(base_need + min_pad) / 1048576.0);
+                    ready = false;
+                    return;
+                }
             }
-            d_ctx_k[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
-            d_ctx_v[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
+            for (int il = 0; il < 3; ++il) {
+                const bool is_swa_l = (m.man.c.dspark_is_swa[il] != 0);
+                if (!is_swa_l && m.all_sf4_vram) {
+                    const int hcap = std::min(max_ctx, 32768);
+                    const size_t elems = (size_t)hcap * kInkKVHeads * kInkHeadDim;
+                    if (InkCudaRunner::alloc_mapped_host<__half>(elems, h_ctx_k_raw[il], d_ctx_k[il]) &&
+                        InkCudaRunner::alloc_mapped_host<__half>(elems, h_ctx_v_raw[il], d_ctx_v[il])) {
+                        ctx_cap[il] = hcap;
+                        ctx_is_host[il] = true;
+                        continue;
+                    }
+                    if (h_ctx_k_raw[il]) { cudaFreeHost(h_ctx_k_raw[il]); h_ctx_k_raw[il] = nullptr; }
+                    if (h_ctx_v_raw[il]) { cudaFreeHost(h_ctx_v_raw[il]); h_ctx_v_raw[il] = nullptr; }
+                    d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
+                }
+                ctx_is_host[il] = false;
+                ctx_cap[il] = is_swa_l ? swa_cap : eff_glob_init;
+                if (!is_swa_l && r.kv_vmm && max_ctx > ctx_cap[il]) {
+                    const uint64_t span = (uint64_t)std::max(max_ctx, r.kv_req_ctx) * kInkKVHeads * kInkHeadDim * sizeof(__half);
+                    ctx_vmm[il] = ctx_vr_k[il].reserve(span) && ctx_vr_v[il].reserve(span) && ctx_vmm_map(il, ctx_cap[il]);
+                    if (ctx_vmm[il]) {
+                        d_ctx_k[il] = reinterpret_cast<__half*>(ctx_vr_k[il].base());
+                        d_ctx_v[il] = reinterpret_cast<__half*>(ctx_vr_v[il].base());
+                        continue;
+                    }
+                    ctx_vr_k[il].release();
+                    ctx_vr_v[il].release();
+                }
+                d_ctx_k[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
+                d_ctx_v[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
+            }
+            d_f_rnn = dalloc<float>((size_t)frnn_cap * kInkHidden);
         }
-        d_f_rnn = dalloc<float>((size_t)frnn_cap * kInkHidden);
 
         const int B = kInkDsparkBlock;  // 8
         d_cur         = dalloc<float>(B * kInkHidden);
@@ -2120,11 +2412,25 @@ struct InkDSpark {
                 d_kc_tmp, (const float*)m.trunk_ptr(p + ".self_attn.k_norm_ctx.weight"),
                 d_pos, m.man.c.dspark_rope_theta, M, kInkKVHeads);
             InkKvVisitDesc desc{};
-            desc.k_f16 = d_ctx_k[il];
-            desc.v_f16 = d_ctx_v[il];
-            desc.cap_pos = ctx_cap[il];
-            desc.is_swa = (m.man.c.dspark_is_swa[il] != 0);
-            desc.kv_fmt = 0;
+            if (ctx_is_fp8) {
+                desc.k_f8 = d_ctx_k8[il];
+                desc.v_f8 = d_ctx_v8[il];
+                desc.k_sc = d_ctx_ksc[il];
+                desc.v_sc = d_ctx_vsc[il];
+                desc.kv_fmt = 1;
+                desc.cap_pos = max_ctx;
+                desc.dev_cap = max_ctx;
+                desc.host_cap = 0;
+                desc.is_swa = false;
+            } else {
+                desc.k_f16 = d_ctx_k[il];
+                desc.v_f16 = d_ctx_v[il];
+                desc.cap_pos = ctx_cap[il];
+                desc.dev_cap = ctx_cap[il];
+                desc.host_cap = 0;
+                desc.is_swa = (m.man.c.dspark_is_swa[il] != 0);
+                desc.kv_fmt = 0;
+            }
             k_ink_kv_write<<<g, 128, 0, r.st>>>(d_kc_tmp, d_vc_tmp, nullptr, 0, d_pos, desc, M);
         }
         k_dspark_mix_taps_ring<<<M, 256, 0, r.st>>>(
@@ -2163,15 +2469,27 @@ struct InkDSpark {
                 float* qkv_ys[3] = { d_q, d_k, d_v };
                 r.linear_multi(qkv_names, qkv_ys, 3, d_h, B);
             } else {
-                dspark_linear_b8(p + ".self_attn.q_proj.weight", d_h, d_q, B, false);
-                dspark_linear_b8(p + ".self_attn.k_proj.weight", d_h, d_k, B, true);
-                dspark_linear_b8(p + ".self_attn.v_proj.weight", d_h, d_v, B, true);
+                const std::string qkv_names[3] = {
+                    p + ".self_attn.q_proj.weight", p + ".self_attn.k_proj.weight", p + ".self_attn.v_proj.weight"
+                };
+                float* qkv_ys[3] = { d_q, d_k, d_v };
+                r.linear_multi(qkv_names, qkv_ys, 3, d_h, B);
             }
             k_dspark_rmsnorm_rope<<<dim3(kInkHeads, B), 128, 0, r.st>>>(
                 d_q, (const float*)m.trunk_ptr(p + ".self_attn.q_norm.weight"), d_pos, m.man.c.dspark_rope_theta, B, kInkHeads);
             k_dspark_rmsnorm_rope<<<dim3(kInkKVHeads, B), 128, 0, r.st>>>(
                 d_k, (const float*)m.trunk_ptr(p + ".self_attn.k_norm.weight"), d_pos, m.man.c.dspark_rope_theta, B, kInkKVHeads);
-            if (ctx_is_host[il]) {
+            if (ctx_is_fp8) {
+                k_dspark_block_attn_splitk<<<dim3(kInkKVHeads, kInkAttnSplits), 256, 0, r.st>>>(
+                    d_q, d_k, d_v,
+                    d_ctx_k[il], d_ctx_v[il],
+                    d_ctx_k8[il], d_ctx_v8[il], d_ctx_ksc[il], d_ctx_vsc[il],
+                    ctx_is_fp8, d_apos,
+                    m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win,
+                    r.d_attn_pm, r.d_attn_pl, r.d_attn_po);
+                k_ink_flash_gqa_merge<<<dim3(kInkHeads, B), 128, 0, r.st>>>(
+                    r.d_attn_pm, r.d_attn_pl, r.d_attn_po, nullptr, d_attn_out, B);
+            } else if (ctx_is_host[il]) {
                 k_dspark_block_attn_batch<<<dim3(kInkKVHeads, 1), 128, 0, r.st>>>(
                     d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], nullptr, d_apos,
                     m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ctx_cap[il], 1, d_attn_out);
@@ -2208,8 +2526,9 @@ struct InkDSpark {
                 r.linear_multi(gu_names, gu_ys, 2, d_h, B);
                 k_dspark_swiglu<<<(B * kInkDsparkInter + 255) / 256, 256, 0, r.st>>>(d_g, d_u, d_act, B * kInkDsparkInter);
             } else {
-                dspark_linear_b8(p + ".mlp.gate_proj.weight", d_h, d_g, B, false);
-                dspark_linear_b8(p + ".mlp.up_proj.weight", d_h, d_u, B, true);
+                const std::string gu_names[2] = { p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight" };
+                float* gu_ys[2] = { d_g, d_u };
+                r.linear_multi(gu_names, gu_ys, 2, d_h, B);
                 k_dspark_swiglu<<<(B * kInkDsparkInter + 255) / 256, 256, 0, r.st>>>(d_g, d_u, d_act, B * kInkDsparkInter);
             }
             dspark_linear_b8(p + ".mlp.down_proj.weight", d_act, d_proj, B, false);
@@ -2266,7 +2585,7 @@ struct InkDSpark {
             const float* hs = d_cur + (size_t)(s + 1) * kInkHidden;
             k_dspark_markov_prep<<<1, 256, 0, r.st>>>(
                 prev_ptr, d_rnn_state, hs, d_f_rnn, d_apos, frnn_cap,
-                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint);
+                m.mw1_ptr(), ti_mw1.fmt, d_rnn_joint);
             dspark_linear_b8("dspark.markov_head.rnn_proj.weight", d_rnn_joint, d_rnn_proj, 1);
             k_dspark_markov_gru_upd<<<1, 256, 0, r.st>>>(
                 d_rnn_proj, (const float*)(m.d_trunk + ti_rpb.off), d_rnn_state, d_rnn_lat);
@@ -2277,9 +2596,16 @@ struct InkDSpark {
                 k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
                     m.unembed_screen.q8, m.unembed_screen.sc, d_corr,
                     d_cand_ids + (size_t)s * K_cand, nullptr, K_cand, 1, d_cand_scores);
+            } else if ((m.sm_cc == 61 || m.sm_cc >= 75) && ti_un.fmt == FMT_S6_K) {
+                k_ink_quant_q8_1<<<(kInkHidden / 64 + 7) / 8, 256, 0, r.st>>>(d_corr, r.moe_ws.xq_sk, 1, kInkHidden);
+                k_dspark_score_cand_sk_dp4a_batch<FMT_S6_K><<<(K_cand + 15) / 16, 64, 0, r.st>>>(
+                    m.unembed_ptr(), r.moe_ws.xq_sk,
+                    d_cand_ids + (size_t)s * K_cand,
+                    m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
+                    K_cand, 1, d_cand_scores);
             } else {
                 k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                    m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
+                    m.unembed_ptr(), ti_un.fmt, (int)ti_un.rows(),
                     d_corr, d_cand_ids + (size_t)s * K_cand,
                     m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
                     K_cand, d_cand_scores);
@@ -2310,7 +2636,7 @@ struct InkDSpark {
             const float* hs = d_cur + (size_t)(s + 1) * kInkHidden;
             k_dspark_markov_prep_batch<<<nw, 256, 0, r.st>>>(
                 d_beam_prev_tok, d_beam_state, hs, d_f_rnn, d_apos, frnn_cap,
-                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint_b, nw);
+                m.mw1_ptr(), ti_mw1.fmt, d_rnn_joint_b, nw);
             dspark_linear_b8("dspark.markov_head.rnn_proj.weight", d_rnn_joint_b, d_rnn_proj_b, nw);
             k_dspark_markov_gru_upd_batch<<<nw, 256, 0, r.st>>>(
                 d_rnn_proj_b, (const float*)(m.d_trunk + ti_rpb.off),
@@ -2322,10 +2648,18 @@ struct InkDSpark {
                 k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
                     m.unembed_screen.q8, m.unembed_screen.sc, d_corr_b,
                     d_cand_ids + (size_t)s * K_cand, nullptr, K_cand, nw, d_cand_scores_b);
+            } else if ((m.sm_cc == 61 || m.sm_cc >= 75) && ti_un.fmt == FMT_S6_K) {
+                const int nblk = nw * (kInkHidden / 64);
+                k_ink_quant_q8_1<<<(nblk + 7) / 8, 256, 0, r.st>>>(d_corr_b, r.moe_ws.xq_sk, nw, kInkHidden);
+                k_dspark_score_cand_sk_dp4a_batch<FMT_S6_K><<<(K_cand + 15) / 16, 64, 0, r.st>>>(
+                    m.unembed_ptr(), r.moe_ws.xq_sk,
+                    d_cand_ids + (size_t)s * K_cand,
+                    m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
+                    K_cand, nw, d_cand_scores_b);
             } else {
                 for (int b = 0; b < nw; ++b) {
                     k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                        m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
+                        m.unembed_ptr(), ti_un.fmt, (int)ti_un.rows(),
                         d_corr_b + (size_t)b * kInkHidden, d_cand_ids + (size_t)s * K_cand,
                         m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
                         K_cand, d_cand_scores_b + (size_t)b * K_cand);
@@ -2341,6 +2675,7 @@ struct InkDSpark {
 
     // Draft 7 tokens (Block-8) at custom RoPE position pos0 while attending committed ctx [0..ctx_apos-1]!
     void draft_block8_at(int32_t anchor_tok, int ctx_apos, int pos0, int32_t* out_ids_7, float* out_conf_7 = nullptr) {
+        r.ensure_decode_ready();
         if (df2) {
             // a block that starts past the committed context (the 2-block chain) attends the context and its own rows; the gap in between is masked
             float conf[7];
@@ -2474,6 +2809,7 @@ struct InkDSpark {
     // Draft True W=2..4 Multi-Branch Bayes-Optimal Connected Tree (M <= 16..32 nodes, CUDA Graph captured!)
     // When adaptive_moe_ratio > 0, dynamically picks M* in {4, 6, 8, 10, 12, 16} maximizing E[emit(M)] / (1 + ratio*(1-(15/16)^M))!
     void draft_beam_tree(int32_t anchor_tok, int apos, int beam_w, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio = 0.0f, float plain_margin = 0.0f) {
+        r.ensure_decode_ready();
         if (df2) { draft_chain_tree_df2(anchor_tok, apos, max_nodes, out_tree, adaptive_moe_ratio, plain_margin); return; }
         beam_w = std::max(1, std::min(kInkMaxBeam, beam_w));
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
@@ -2625,23 +2961,38 @@ struct InkDSpark {
         bf16_cache.clear();
         if (d_bf16_pool) { cudaFree(d_bf16_pool); d_bf16_pool = nullptr; }
         if (d_unembed_fp16) { cudaFree(d_unembed_fp16); d_unembed_fp16 = nullptr; }
-        for (int il = 0; il < 3; ++il) {
-            if (ctx_is_host[il]) {
-                if (h_ctx_k_raw[il]) { cudaFreeHost(h_ctx_k_raw[il]); h_ctx_k_raw[il] = nullptr; }
-                if (h_ctx_v_raw[il]) { cudaFreeHost(h_ctx_v_raw[il]); h_ctx_v_raw[il] = nullptr; }
-                d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
-                ctx_is_host[il] = false;
-            } else if (ctx_vmm[il]) {
-                d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
-                ctx_vr_k[il].release(); ctx_vr_v[il].release();
-                ctx_vmm[il] = false;
-            } else {
-                if (d_ctx_k[il]) { cudaFree(d_ctx_k[il]); d_ctx_k[il] = nullptr; }
-                if (d_ctx_v[il]) { cudaFree(d_ctx_v[il]); d_ctx_v[il] = nullptr; }
+        if (ctx_is_host_mapped) {
+            for (int il = 0; il < 3; ++il) {
+                if (h_ctx_k[il])   { cudaFreeHost(h_ctx_k[il]);   h_ctx_k[il]   = nullptr; d_ctx_k[il]   = nullptr; }
+                if (h_ctx_v[il])   { cudaFreeHost(h_ctx_v[il]);   h_ctx_v[il]   = nullptr; d_ctx_v[il]   = nullptr; }
+                if (h_ctx_k8[il])  { cudaFreeHost(h_ctx_k8[il]);  h_ctx_k8[il]  = nullptr; d_ctx_k8[il]  = nullptr; }
+                if (h_ctx_v8[il])  { cudaFreeHost(h_ctx_v8[il]);  h_ctx_v8[il]  = nullptr; d_ctx_v8[il]  = nullptr; }
+                if (h_ctx_ksc[il]) { cudaFreeHost(h_ctx_ksc[il]); h_ctx_ksc[il] = nullptr; d_ctx_ksc[il] = nullptr; }
+                if (h_ctx_vsc[il]) { cudaFreeHost(h_ctx_vsc[il]); h_ctx_vsc[il] = nullptr; d_ctx_vsc[il] = nullptr; }
             }
+            if (h_f_rnn) { cudaFreeHost(h_f_rnn); h_f_rnn = nullptr; d_f_rnn = nullptr; }
+            ctx_is_host_mapped = false;
+            ctx_is_fp8 = false;
+        } else {
+            for (int il = 0; il < 3; ++il) {
+                if (ctx_is_host[il]) {
+                    if (h_ctx_k_raw[il]) { cudaFreeHost(h_ctx_k_raw[il]); h_ctx_k_raw[il] = nullptr; }
+                    if (h_ctx_v_raw[il]) { cudaFreeHost(h_ctx_v_raw[il]); h_ctx_v_raw[il] = nullptr; }
+                    d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
+                    ctx_is_host[il] = false;
+                } else if (ctx_vmm[il]) {
+                    d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
+                    ctx_vr_k[il].release(); ctx_vr_v[il].release();
+                    ctx_vmm[il] = false;
+                } else {
+                    if (d_ctx_k[il]) { cudaFree(d_ctx_k[il]); d_ctx_k[il] = nullptr; }
+                    if (d_ctx_v[il]) { cudaFree(d_ctx_v[il]); d_ctx_v[il] = nullptr; }
+                }
+            }
+            if (d_f_rnn) { cudaFree(d_f_rnn); d_f_rnn = nullptr; }
         }
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        fr(d_f_rnn); fr(d_cur); fr(d_h); fr(d_q); fr(d_k); fr(d_v); fr(d_qkv_fused); fr(d_gu_fused); fr(d_attn_out);
+        fr(d_cur); fr(d_h); fr(d_q); fr(d_k); fr(d_v); fr(d_qkv_fused); fr(d_gu_fused); fr(d_attn_out);
         fr(d_proj); fr(d_g); fr(d_u); fr(d_act); fr(d_ctx_tmp); fr(d_kc_tmp); fr(d_vc_tmp); fr(d_kv_ctx_fused);
         fr(d_base_logits); fr(d_cand_ids); fr(d_cand_base); fr(d_top_tmp_ids); fr(d_top_tmp_vals); fr(d_h_q8); fr(d_h_sc); fr(d_cand_scores);
         fr(d_rnn_state); fr(d_rnn_joint); fr(d_rnn_proj); fr(d_rnn_lat);

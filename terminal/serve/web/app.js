@@ -116,7 +116,7 @@ function saveApiKey(notify = false) {
   }
 }
 $("api-key").oninput = () => saveApiKey();
-$("api-key").onchange = () => saveApiKey(true);
+$("api-key").onchange = () => { saveApiKey(true); loadProfiles(); };
 
 let health = {model: "strata", family: null, images: false, max_context: 0};
 function thinkingForFamily(v, family = health && health.family) {
@@ -149,13 +149,73 @@ function renderEmptyChat() {
                                         : tr("composer.attach", "Attach a text file (or drop it here). Pictures are not available with this model.");
   $("chat-empty-sub").textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
 }
+let _loadPollTimer = null;
+function applyLoadingProgress(h) {
+  const ld = h && h.loading;
+  if (!ld) return;
+  const pill = $("pill"), pillText = $("pill-text");
+  if (ld.state === "loading") {
+    const p = Math.max(0, Math.min(100, Number(ld.percent) || 0));
+    if (pill && pillText) {
+      pill.dataset.state = "busy";
+      pillText.textContent = `Loading ${p}%`;
+    }
+    const prog = $("state-progress");
+    if (prog) {
+      prog.dataset.tone = "info";
+      $("state-label").textContent = "Loading";
+      $("state-detail").textContent = `${ld.stage} · ${p}%${ld.elapsed_s ? ` (${ld.elapsed_s}s)` : ""}`;
+      $("state-bar").style.width = `${p}%`;
+    }
+  } else if (ld.state === "error") {
+    if (pill && pillText) {
+      pill.dataset.state = "error";
+      pillText.textContent = "Load failed";
+    }
+    const prog = $("state-progress");
+    if (prog) {
+      prog.dataset.tone = "danger";
+      $("state-label").textContent = "Load failed";
+      $("state-detail").textContent = ld.error ? `${ld.stage} — ${ld.error}` : ld.stage;
+      $("state-bar").style.width = "100%";
+    }
+  }
+}
+function scheduleLoadPoll() {
+  if (_loadPollTimer) return;
+  _loadPollTimer = setTimeout(async () => {
+    _loadPollTimer = null;
+    try {
+      const hr = await fetch("health");
+      if (hr.ok) {
+        const h = await hr.json();
+        health = h;
+        applyLoadingProgress(h);
+        if (h && h.loading && h.loading.state === "loading") {
+          scheduleLoadPoll();
+        } else if (h && h.loaded) {
+          renderEmptyChat();
+          syncThinkingUI();
+          loadProfiles();
+        }
+      } else {
+        scheduleLoadPoll();
+      }
+    } catch (e) {
+      scheduleLoadPoll();
+    }
+  }, 1500);
+}
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
     // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
+    applyLoadingProgress(health);
+    if (health && health.loading && health.loading.state === "loading") scheduleLoadPoll();
     renderEmptyChat();
     syncThinkingUI();
+    loadProfiles();
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     StrataExperts.init({headers, timeStr});
@@ -309,6 +369,122 @@ function modelButton(live) {
   if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
   return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
 }
+let activeProfile = "";
+function setModelMenuOpen(open) {
+  const picker = $("model-picker"), btn = $("model-btn"), menu = $("model-menu");
+  if (!picker || !btn || !menu) return;
+  picker.dataset.open = open ? "true" : "false";
+  btn.setAttribute("aria-expanded", String(open));
+  menu.hidden = !open;
+}
+async function switchToProfile(target) {
+  const btn = $("model-btn"), label = $("model-label");
+  setModelMenuOpen(false);
+  if (!target || target === activeProfile || modelOp) return;
+  const live = (lastMetrics && lastMetrics.live) || {};
+  if (turnBlocksUnload(live)) {
+    toast("warn", tr("model.busy", "Model is busy"), tr("model.stopFirstDot", "Stop the reply, then unload."));
+    return;
+  }
+  if (!confirm(`Switch model to "${target}"? The current model will unload and "${target}" will load.`)) return;
+  modelOp = "load";
+  if (btn) btn.disabled = true;
+  if (label) label.textContent = target;
+  modelButton(live);
+  toast("info", "Switching model", `Loading ${target}… this can take a minute.`);
+  try {
+    const r = await fetch("switch-model", {method: "POST", headers: headers(true), body: JSON.stringify({profile: target})});
+    let body = {};
+    try { body = await r.json(); } catch (e) {}
+    if (!r.ok) {
+      const msg = (body.error && body.error.message) || `HTTP ${r.status}`;
+      toast(r.status === 409 ? "warn" : "error", "Switch failed", msg);
+      if (label) label.textContent = activeProfile;
+      modelOp = null;
+      if (btn) btn.disabled = false;
+      if (lastMetrics) render(lastMetrics); else modelButton({});
+      return;
+    }
+    if (body.status === "unchanged") {
+      modelOp = null;
+      if (btn) btn.disabled = false;
+      if (lastMetrics) render(lastMetrics); else modelButton({});
+      return;
+    }
+    const deadline = Date.now() + 300000;
+    await new Promise((res) => setTimeout(res, 1500));
+    while (Date.now() < deadline) {
+      try {
+        const hr = await fetch("health");
+        if (hr.ok) {
+          const h = await hr.json();
+          applyLoadingProgress(h);
+          if (h && h.loaded) {
+            health = h;
+            renderEmptyChat();
+            syncThinkingUI();
+            toast("success", "Model switched", `${target} (${h.model}) is ready.`);
+            break;
+          }
+        }
+      } catch (e) {}
+      await new Promise((res) => setTimeout(res, 2000));
+    }
+  } catch (e) {
+    toast("error", "Switch failed", tr("model.noAnswer", "The server did not answer."));
+    if (label) label.textContent = activeProfile;
+  } finally {
+    modelOp = null;
+    if (btn) btn.disabled = false;
+    loadProfiles();
+    if (lastMetrics) render(lastMetrics); else modelButton({});
+  }
+}
+async function loadProfiles() {
+  const picker = $("model-picker"), btn = $("model-btn"), label = $("model-label"), menu = $("model-menu");
+  if (!picker || !btn || !label || !menu) return;
+  try {
+    const r = await fetch("api/profiles", {headers: headers()});
+    if (!r.ok) return;
+    const data = await r.json();
+    const list = (data && data.profiles) || [];
+    activeProfile = (data && data.active) || "";
+    if (list.length < 2) { picker.hidden = true; setModelMenuOpen(false); fitHeader(); return; }
+    label.textContent = activeProfile || list[0].name;
+    menu.innerHTML = "";
+    for (const p of list) {
+      const opt = document.createElement("button");
+      opt.type = "button";
+      opt.className = "model-picker__opt";
+      opt.setAttribute("role", "option");
+      opt.setAttribute("aria-selected", String(!!p.active));
+      opt.title = p.model || p.name;
+      const dot = document.createElement("span");
+      dot.className = "model-picker__dot";
+      const txt = document.createElement("span");
+      txt.textContent = p.name;
+      opt.append(dot, txt);
+      opt.onclick = () => switchToProfile(p.name);
+      menu.appendChild(opt);
+    }
+    picker.hidden = false;
+    btn.disabled = !!modelOp;
+    fitHeader();
+  } catch (e) {}
+}
+if ($("model-btn")) {
+  $("model-btn").onclick = (e) => {
+    e.stopPropagation();
+    const picker = $("model-picker");
+    setModelMenuOpen(picker && picker.dataset.open !== "true");
+  };
+  document.addEventListener("click", (e) => {
+    const picker = $("model-picker");
+    if (picker && picker.dataset.open === "true" && !picker.contains(e.target)) setModelMenuOpen(false);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") setModelMenuOpen(false); });
+}
+
 $("unload-btn").onclick = async () => {
   if (modelOp) return;
   const live = (lastMetrics && lastMetrics.live) || {};
@@ -392,8 +568,14 @@ function render(m) {
   const last = (m.requests || [])[0];
   // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
   // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
-  const localLoad = live.state === "unloaded" && (busy != null || imageBusy);
-  if (modelOp === "load") {
+  const ld = health && health.loading;
+  const localLoad = live.state === "unloaded" && (busy != null || imageBusy || (ld && ld.state === "loading"));
+  if (ld && ld.state === "error") {
+    setPill("error", "Load failed");
+  } else if (ld && ld.state === "loading") {
+    const p = Math.max(0, Math.min(100, Number(ld.percent) || 0));
+    setPill("reading", `Loading · ${p}%`);
+  } else if (modelOp === "load") {
     setPill("idle", tr("model.loading", "Loading…"));
   } else if (modelOp === "unload") {
     setPill("idle", tr("model.unloading", "Unloading…"));
@@ -414,7 +596,8 @@ function render(m) {
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
-  if (tab === "monitor") renderConvCache(m.conversation_cache);
+  if (tab === "monitor") renderConvCache(m.conversation_cache, m.disk_cache);
+  if (tab === "monitor") renderDiskCache(m.disk_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
@@ -425,7 +608,7 @@ function since(t) {
   const s = Math.max(0, Date.now() / 1000 - t);
   return s < 60 ? "just now" : s < 3600 ? `${fmt(s / 60)} min ago` : `${fmt(s / 3600, 1)} h ago`;
 }
-function renderConvCache(c) {
+function renderConvCache(c, dc) {
   $("cc-card").hidden = !c;
   if (!c) return;                                  // an older server
   const pct = (a, b) => (b ? `${Math.min(100, (100 * a) / b)}%` : "0%");
@@ -448,7 +631,62 @@ function renderConvCache(c) {
   ]);
   $("cc-note").textContent = c.enabled
     ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
-    : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
+    : (dc && dc.enabled)
+      ? "The engine keeps the active conversation in live memory; multi-conversation parking and reboot persistence are handled on disk below."
+      : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
+}
+
+function renderDiskCache(dc) {
+  const card = $("dc-card");
+  if (!card) return;
+  const active = Boolean(dc && dc.enabled);
+  card.hidden = !active;
+  if (!active) return;
+  const pct = (a, b) => (b ? `${Math.min(100, (100 * a) / b)}%` : "0%");
+  const sizeText = (b) => (b >= 1073741824 ? `${gb(b, 2)} GB` : `${fmt(b / 1048576, b >= 104857600 ? 0 : 1)} MB`);
+  $("dc-sum").textContent = `${fmt(dc.sessions)} saved ${dc.sessions === 1 ? "session" : "sessions"} · ${kfmt(dc.total_tokens || 0)} tok on disk`;
+  $("dc-space-text").textContent = `${gb(dc.used_bytes, 2)} / ${gb(dc.budget_bytes, 1)} GB`;
+  $("dc-space-bar").style.width = pct(dc.used_bytes, dc.budget_bytes);
+
+  const periodic = dc.periodic_save_tokens || 16384;
+  if (!dc.live_tokens) {
+    $("dc-live-text").textContent = "Empty";
+    $("dc-live-bar").style.width = "0%";
+  } else if (dc.live_dirty) {
+    $("dc-live-text").textContent = `${kfmt(dc.live_tokens)} tok (+${kfmt(dc.live_unsaved_tokens)} unsaved)`;
+    $("dc-live-bar").style.width = pct(dc.live_unsaved_tokens, periodic);
+  } else {
+    $("dc-live-text").textContent = `${kfmt(dc.live_tokens)} tok (synced)`;
+    $("dc-live-bar").style.width = "100%";
+  }
+
+  let evText = null;
+  if (dc.last_event) {
+    const ev = dc.last_event;
+    const why = ev.reason ? ` · ${ev.reason}` : "";
+    const ck = ev.kind === "saved" && ev.checkpoints ? ` · ${fmt(ev.checkpoints)} ckpt` : "";
+    const tokPart = ev.kind === "restored" && ev.reused_tokens != null && ev.reused_tokens < ev.tokens
+      ? `Restored ${fmt(ev.reused_tokens)} of ${fmt(ev.tokens)} tokens`
+      : `${ev.kind === "saved" ? "Saved" : "Restored"} ${fmt(ev.tokens)} tokens`;
+    evText = `${tokPart}${ck} (${sizeText(ev.bytes)} in ${fmt(ev.ms)} ms${why}), ${since(ev.at)}`;
+  }
+  const xfer = `${fmt(dc.saves)} saved · ${fmt(dc.restores)} restored` +
+               (dc.restored_tokens ? ` (${kfmt(dc.restored_tokens)} tok reused)` : "") +
+               (dc.evictions ? ` · ${fmt(dc.evictions)} evicted` : "");
+  facts($("dc-facts"), [
+    ["Saved / restored", xfer],
+    ["Last disk transfer", evText],
+    ["Cache folder", dc.dir || null],
+  ]);
+
+  const entries = dc.entries || [];
+  const box = $("dc-sessions");
+  box.hidden = !entries.length;
+  box.innerHTML = entries.map((e) => {
+    const ckTip = e.checkpoints != null ? ` · ${fmt(e.checkpoints)} ckpt` : "";
+    return `<span class="chip" title="Session ${esc(e.id)} · ${fmt(e.tokens)} tokens${esc(ckTip)}">${esc(`${kfmt(e.tokens)} tok · ${sizeText(e.bytes)} · ${since(e.last_used)}`)}</span>`;
+  }).join("");
+  $("dc-note").textContent = "Saves automatically on conversation switch, after 30 s idle, every 16K new tokens, before unload, and on shutdown; oldest sessions evict when the budget fills.";
 }
 
 function renderTotals(t) {
@@ -600,18 +838,30 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
-  const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
+  const ldNow = health && health.loading && health.loading.state === "loading";
+  const starting = ldNow || modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
   const on = !modelOp && live.queued > 0 ? "queued" : live.state;
   for (const b of document.querySelectorAll("#state-badges .st-badge")) {
     const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
     b.classList.toggle("on", lit);
   }
   const prog = $("state-progress");
+  const ld = health && health.loading;
   let label = "Waiting for a request", detail = "", pct = 0;
-  if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
+  if (ld && ld.state === "error") {
+    label = "Load failed";
+    prog.dataset.tone = "danger";
+    pct = 100;
+    detail = ld.error ? `${ld.stage} — ${ld.error}` : ld.stage;
+  } else if ((ld && ld.state === "loading") || modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
     label = "Loading";
-    delete prog.dataset.tone;
-    detail = "The model is loading.";
+    prog.dataset.tone = "info";
+    if (ld && ld.state === "loading") {
+      pct = Math.max(0, Math.min(100, Number(ld.percent) || 0));
+      detail = `${ld.stage} · ${pct}%${ld.elapsed_s ? ` (${ld.elapsed_s}s)` : ""}`;
+    } else {
+      detail = "The model is loading.";
+    }
   } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
     label = live.state === "unloaded" ? "Loading" : "Generating image";
     delete prog.dataset.tone;

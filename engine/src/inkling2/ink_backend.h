@@ -43,8 +43,9 @@ struct BackendOpts {
     double ram_experts_gb = -1.0;  // <0 = auto, 0 = GPU+SSD only (bounded 1-2 GiB DMA ring, 0 host arena)
     bool ssd_experts = false;      // first-class GPU+SSD / CPU+SSD direct NVMe streaming mode
     KvDtype kv_dtype = KvDtype::FP16;
-    bool kv_dtype_auto = true;   // default lossless FP16; Host KV Offload handles VRAM capacity (#552)
+    bool kv_dtype_auto = true;       // default lossless FP16; Host KV Offload handles VRAM capacity (#552)
     std::string kv_offload = "auto"; // "auto" | "on" | "off" (zero-copy mapped pinned host global KV spill)
+    int kv_resident = -1;            // >= 0 caps global KV tokens in VRAM; overflow spills to mapped pinned host RAM (-1 = auto)
     bool kv_prealloc = false;    // --kv-prealloc / STRATA_INK_KV_PREALLOC=1 (CUDA, one slot): map the whole max_ctx of the global K/V at start-up, so nothing grows at run time; refuse to start if it does not fit
     bool enable_dspark = true;
     bool draft_forced = false;   // --draft on (or STRATA_INK_DFLASH2_FORCE=1): load the drafter even when it would take the model out of full residency (strata/core/ink_draft_rule.hpp)
@@ -79,6 +80,21 @@ struct CandRows {
     std::vector<float> val;
     std::vector<int32_t> idx;
     std::vector<uint8_t> finite;
+};
+
+struct InkSlotSnapshot {
+    uint64_t model_fp = 0;
+    uint64_t config_fp = 0;
+    int32_t  n_tokens = 0;
+    int32_t  kv_is_fp8 = 0;
+    int32_t  swa_len = 0;
+    int32_t  swa_start = 0;
+    std::vector<int32_t> tokens;
+    std::vector<uint8_t> payload;
+
+    size_t total_bytes() const noexcept {
+        return tokens.size() * sizeof(int32_t) + payload.size();
+    }
 };
 
 class InkBackend {
@@ -276,6 +292,19 @@ public:
 
     // Verify Section 5 selfcheck / golden ops parity on this backend
     virtual bool selfcheck(std::string& err) = 0;
+
+    // Export / import full conversation state for one slot (ShortConv4 + 8 Global KV + 40 SWA-1024 KV)
+    virtual bool export_slot(int slot, int n_tokens, InkSlotSnapshot& out, std::string& err) {
+        (void)slot; (void)n_tokens; (void)out;
+        err = "slot export not supported on this backend";
+        return false;
+    }
+    virtual bool import_slot(int slot, const InkSlotSnapshot& in, std::string& err) {
+        (void)slot; (void)in;
+        err = "slot import not supported on this backend";
+        return false;
+    }
+    virtual int  swa_slack() const noexcept { return 0; }
 
     // Optional opt-in hooks (all default off/no-op unless a backend explicitly opts in):
     // (Batched multi-slot speculative verify is the one hook above, supports_batched_dspark / dspark_spec_step_batched_greedy; the HIP R9700 and Strix backends implement that one.)

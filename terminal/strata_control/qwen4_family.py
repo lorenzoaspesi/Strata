@@ -1618,6 +1618,12 @@ BUILD_ABOUT = {
     "GSQ-RCO-Q3_K": "ISTA-DASLab's GSQ-RCO K-quant Q3_K GGUF of the model, 3.5 bits per weight (community-supported): a balance of size and quality for 16 to 24 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q3_K_XL": "ISTA-DASLab's GSQ-RCO K-quant Q3_K_XL GGUF of the model, 4.0 bits per weight (community-supported): higher quality, for 24 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q4_K_S": "ISTA-DASLab's GSQ-RCO K-quant Q4_K_S GGUF of the model, 4.5 bits per weight (community-supported): the best quality of their builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
+    "AP-Q4_K_XL": "AgentionAI's AP-Q4_K_XL GGUF of the model (community-supported): smaller and closer to Q8_0 than UD-Q4_K_XL; prepared for the engine at install",
+    "AP-Q5_K_M": "AgentionAI's AP-Q5_K_M GGUF of the model (community-supported): higher quality than AP-Q4_K_XL; prepared for the engine at install",
+    "AP-Q6_K": "AgentionAI's AP-Q6_K GGUF of the model (community-supported): near-Q8_0 quality; prepared for the engine at install",
+    "AP-Q8_0": "AgentionAI's AP-Q8_0 GGUF of the model (community-supported): full 8-bit quality; prepared for the engine at install",
+    "AgentionAI-Gyro-M": "AgentionAI's Gyro-M GGUF of the model (community-supported): compact Gyro quantization for 8 to 16 GB cards; prepared for the engine at install",
+    "AgentionAI-Gyro-L": "AgentionAI's Gyro-L GGUF of the model (community-supported): higher-quality Gyro quantization; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -1631,10 +1637,11 @@ BUILD_ABOUT = {
 GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
                "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
                "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
-               "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS), UkisAI's four Swift builds (UKIS_BUILDS) and ISTA-DASLab's four K-quant builds (KQ_BUILDS): GSQ_BUILDS; the first is the default pick
+               "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S",
+               "AP-Q4_K_XL", "AP-Q5_K_M", "AP-Q6_K", "AP-Q8_0", "AgentionAI-Gyro-M", "AgentionAI-Gyro-L")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS), UkisAI's four Swift builds (UKIS_BUILDS) and ISTA-DASLab's four K-quant builds (KQ_BUILDS), then the fork's four AP quants and two Gyro builds (not GSQ-RCO); the first is the default pick
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
-GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the GSQ-RCO builds (ISTA's four, SC117's two abliterated, UkisAI's four Swift), appended after the seven
+GSQ_BUILDS = GGUF_BUILDS[7:21]                                  # the GSQ-RCO builds (ISTA's four, SC117's two abliterated, UkisAI's four Swift, ISTA's four K-quant), appended after the seven
 #: SC117's abliterated GSQ-RCO GGUFs (SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF, Apache-2.0): ISTA's IQ3_XXS / IQ2_S shard 1 with 78 middle-layer writers (L8-L33) changed to lower refusals and every other
 #: tensor, the Dec-7 draft layer blk.40 included, byte-identical to ISTA's (same size, same layout: the trunk view, the in-file drafter and the PLE table are ISTA's).  Opt-in only: never recommended by the fit rule.
 ABL_BUILDS = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")
@@ -1659,6 +1666,10 @@ GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
 GGUF_REVISION = "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c"   # 2026-12-07 Unsloth MTP update (blk.40.* updated; blk.0..39, PLE shard 2, mmproj byte-identical to 85a51187); setup.py builds the file addresses from the repo, this revision and the path
+AGENTION_REPO = "agentionai/Qwen4-35B-A3B-AP-GGUF"
+AGENTION_REVISION = "b78b1c7a7deb18d7a4ff3e8ba97e16c4cfef805c"
+AGENTION_GYRO_REPO = "agentionai/Qwen4-35B-A3B-Gyro-GGUF"
+AGENTION_GYRO_REVISION = "ecf873faf0c636f2f728e36d6a691b470ac2963c"
 #: THE per-quant table (all six Unsloth rows at GGUF_REVISION 252c8a4e; earlier 2026-12-04 85a51187 shard 1 hashes are accepted in GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
@@ -1792,6 +1803,30 @@ GGUF_QUANTS = {
                        "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 20_924_383_520, "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374"),
                        "remote": "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"},
+    # AgentionAI AP-GGUF quants (agentionai/Qwen4-35B-A3B-AP-GGUF): split -noPLE weights + shared Q8_0-PLE table.
+    "AP-Q4_K_XL": {"title": "AP-Q4_K_XL (AgentionAI GGUF)", "hint": "smaller and closer to Q8_0 than UD-Q4_K_XL", "top1": 0.917, "kl": 0.0364, "vram_min_gib": 22.0, "extra_gb": 25.0, "trunk_view": 22_500_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0",
+                   "repo": AGENTION_REPO, "revision": AGENTION_REVISION, "remote_prefix": "",
+                   "shard1": ("Qwen4-35B-A3B-AP-Q4_K_XL-noPLE.gguf", 23_099_703_488, None)},
+    "AP-Q5_K_M": {"title": "AP-Q5_K_M (AgentionAI GGUF)", "hint": "higher quality than AP-Q4_K_XL", "top1": 0.928, "kl": 0.0250, "vram_min_gib": 28.0, "extra_gb": 29.0, "trunk_view": 26_600_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0",
+                  "repo": AGENTION_REPO, "revision": AGENTION_REVISION, "remote_prefix": "",
+                  "shard1": ("Qwen4-35B-A3B-AP-Q5_K_M-noPLE.gguf", 27_312_881_856, None)},
+    "AP-Q6_K": {"title": "AP-Q6_K (AgentionAI GGUF)", "hint": "near-lossless AgentionAI quant", "top1": 0.932, "kl": 0.0219, "vram_min_gib": 32.0, "extra_gb": 32.0, "trunk_view": 29_500_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0",
+                "repo": AGENTION_REPO, "revision": AGENTION_REVISION, "remote_prefix": "",
+                "shard1": ("Qwen4-35B-A3B-AP-Q6_K-noPLE.gguf", 30_236_311_744, None)},
+    "AP-Q8_0": {"title": "AP-Q8_0 (AgentionAI GGUF)", "hint": "straight 8-bit conversion of Qwen4 BF16", "top1": 1.0, "kl": 0.0, "vram_min_gib": 42.0, "extra_gb": 40.0, "trunk_view": 37_500_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0",
+                "repo": AGENTION_REPO, "revision": AGENTION_REVISION, "remote_prefix": "",
+                "shard1": ("Qwen4-35B-A3B-Q8_0-noPLE.gguf", 38_219_235_840, None)},
+    # AgentionAI Gyro GGUFs (agentionai/Qwen4-35B-A3B-Gyro-GGUF): trellis-quantized experts (TQ2_T / TQP6+TQP7) + Q8_0 dense + in-file blk.40 MTP + shared AGENTION_Q8_0 PLE table.
+    "AgentionAI-Gyro-M": {"title": "Gyro-M (AgentionAI Gyro GGUF)", "hint": "compact 11.4 GiB TQ2_T trellis quant with Q8_0 dense & in-file MTP", "top1": None, "kl": None, "vram_min_gib": 12.0, "extra_gb": 13.0,
+               "trunk_view": 11_700_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0", "bpw": 2.25,
+               "repo": AGENTION_GYRO_REPO, "revision": AGENTION_GYRO_REVISION, "remote_prefix": "", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+               "backends": ("cuda", "hip", "sycl"),
+               "shard1": ("Qwen4-35B-A3B-Gyro-M-noPLE.gguf", 12_194_528_352, None)},
+    "AgentionAI-Gyro-L": {"title": "Gyro-L (AgentionAI Gyro GGUF)", "hint": "15.7 GiB TQP6/TQP7 pair-trellis quant with Q8_0 dense & in-file MTP", "top1": None, "kl": 0.0713, "vram_min_gib": 16.0, "extra_gb": 17.5,
+               "trunk_view": 16_400_000_000, "pack": 820_000_000, "ple": "AGENTION_Q8_0", "bpw": 3.25,
+               "repo": AGENTION_GYRO_REPO, "revision": AGENTION_GYRO_REVISION, "remote_prefix": "", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+               "backends": ("cuda", "hip", "sycl"),
+               "shard1": ("Qwen4-35B-A3B-Gyro-L-noPLE.gguf", 16_892_148_832, None)},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
@@ -1804,6 +1839,7 @@ GGUF_PLE_SHARDS = {
     "IQ4_NL": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"),
     "Q5_1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", 15_360_344_256, "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e", "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf"),
     "Q8_0": ("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e", "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"),
+    "AGENTION_Q8_0": ("Qwen4-35B-A3B-Q8_0-PLE.gguf", 21_760_490_368, None, "Qwen4-35B-A3B-Q8_0-PLE.gguf"),
 }
 GGUF_DEFAULT_PLE = "IQ4_NL"
 
@@ -2644,13 +2680,26 @@ def mtp_sidecar_pack_args(path: str | os.PathLike, out_dir: str | os.PathLike, k
     if kind == "safetensors":
         return ["--safetensors", str(path), "--out", str(out_dir), "--experts", "q8_0"]
     raise ValueError(f"MTP sidecar kind {kind!r} does not need qwen4_mtp_rt.py packing")
+def gguf_repo(build=None, role: str | None = None) -> str:
+    """The Hugging Face repository for a GGUF build and file role (mmproj/mtp always come from Unsloth's repo)."""
+    if role in ("mmproj", "mtp"):
+        return GGUF_REPO
+    return GGUF_QUANTS[_quant(build)].get("repo", GGUF_REPO)
+
+
+def gguf_revision(build=None, role: str | None = None) -> str:
+    """The pinned Hugging Face revision for a GGUF build and file role."""
+    if role in ("mmproj", "mtp"):
+        return GGUF_REVISION
+    return GGUF_QUANTS[_quant(build)].get("revision", GGUF_REVISION)
 
 
 def gguf_remote(build=None) -> dict:
     """role -> the path of the file in the repo, for one quant (shard 2 is the same bytes in every folder of the same PLE type: one fetch)."""
     q = _quant(build)
     out = dict(GGUF_REMOTE)
-    out["shard1"] = GGUF_QUANTS[q].get("remote") or q + "/" + gguf_files(q)["shard1"][0]          # a GSQ-RCO file is in the root of ISTA's repo, an Unsloth quant in its own folder
+    prefix = GGUF_QUANTS[q].get("remote_prefix")
+    out["shard1"] = GGUF_QUANTS[q].get("remote") or ((prefix if prefix is not None else q + "/") + gguf_files(q)["shard1"][0])
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][3]
     for kind in gguf_ple_options(q):
         out[GGUF_PLE_OPTIONS[kind]["role"]] = GGUF_PLE_EXTRA[kind][3]
@@ -2658,14 +2707,17 @@ def gguf_remote(build=None) -> dict:
 
 
 def gguf_source(build=None, role="shard1") -> tuple[str, str]:
-    """(repo, revision) a file of a GGUF build is fetched from: a row's own for its shard 1 (the GSQ-RCO builds: ISTA-DASLab's repo), Unsloth's GGUF_REPO / GGUF_REVISION for everything else (the PLE table and the
-    picture reader are Unsloth's files for every build)."""
-    row = GGUF_QUANTS[_quant(build)]
+    """(repo, revision) a file of a GGUF build is fetched from: a row's own for its shard 1 (the GSQ-RCO / AgentionAI builds),
+    AgentionAI's AP repo for AGENTION_Q8_0 shard2, and Unsloth's GGUF_REPO / GGUF_REVISION for everything else."""
+    q = _quant(build)
+    row = GGUF_QUANTS[q]
     if role == "shard1" and row.get("repo"):
         return row["repo"], row.get("revision") or "main"
     for opt in GGUF_PLE_OPTIONS.values():                            # a PLE table chosen in place of the build's own (BF16: ISTA-DASLab's public repo)
         if role == opt["role"]:
             return opt["repo"], opt["revision"]
+    if role == "shard2" and gguf_ple_kind(q) == "AGENTION_Q8_0":
+        return AGENTION_REPO, AGENTION_REVISION
     return GGUF_REPO, GGUF_REVISION
 
 

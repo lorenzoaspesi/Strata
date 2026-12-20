@@ -797,6 +797,9 @@ public:
         strata::ink::ink_alloc_throws() = !(retry_env && std::atoi(retry_env) == 0);
         struct ThrowGuard { ~ThrowGuard() { strata::ink::ink_alloc_throws() = false; } } throw_guard;
         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
+        const size_t dspark_post_reserve = (opts.enable_dspark && model_.man.has_dspark)
+                                         ? ((prop.totalGlobalMem <= (10ull << 30)) ? (64ull << 20) : (256ull << 20))
+                                         : 0ull;
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
@@ -816,7 +819,7 @@ public:
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_PROF=1: eager launches, per-phase timing (runner phases every 50 batched steps, host phases every 32)\n");
             }
             try {
-                runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode);
+                runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode, dspark_post_reserve, opts.kv_resident);
                 break;
             } catch (const strata::ink::InkAllocFailure& ex) {
                 runner_->free_all();
@@ -913,9 +916,11 @@ public:
 
         runner_->pick_cold_lane();   // STRATA_INK_EXACT unset: time the CPU lane and the copy-in lane for the cold experts once, keep the faster
 
-        // Allocate snapshot buffer (3.83 MB) + selected hidden gather buffers
+        // Allocate snapshot buffer (3.83 MB) + prompt-end checkpoint buffer (3.83 MB) + selected hidden gather buffers
         if (!model_.ls_active) {
-            d_sconv_snap_ = strata::ink::dalloc<float>((size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh);
+            d_sconv_snap_        = strata::ink::dalloc<float>((size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh);
+            d_sconv_prompt_snap_ = strata::ink::dalloc<float>((size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh);
+            prompt_snap_len_     = -1;
         }
         d_h_sel_      = strata::ink::dalloc<float>((size_t)runner_->max_batch * strata::ink::kInkHidden);
         d_sel_idx_    = strata::ink::dalloc<int32_t>(runner_->max_batch);
@@ -1103,7 +1108,7 @@ public:
                 ck.dspark_k.reserve(nd); ck.dspark_v.reserve(nd);
             }
             for (int il = 0; il < 3; ++il) {
-                if (model_.man.c.dspark_is_swa[il] == 0) continue;
+                if (dspark_->ctx_is_fp8 || !dspark_->d_ctx_k[il] || model_.man.c.dspark_is_swa[il] == 0) continue;
                 const int cap = dspark_->ctx_cap[il];
                 const int s0 = std::max(0, seq_len - model_.man.c.dspark_swa_win);
                 const int np = seq_len - s0;
@@ -1191,7 +1196,7 @@ public:
         if (slot == 0 && ck.has_dspark && dspark_ && dspark_->ready && !dspark_->df2) {
             size_t dk_o = 0, dv_o = 0;
             for (int il = 0; il < 3; ++il) {
-                if (model_.man.c.dspark_is_swa[il] == 0) continue;
+                if (dspark_->ctx_is_fp8 || !dspark_->d_ctx_k[il] || model_.man.c.dspark_is_swa[il] == 0) continue;
                 const int cap = dspark_->ctx_cap[il];
                 const int s0 = std::max(0, seq_len - model_.man.c.dspark_swa_win);
                 const int np = seq_len - s0;
@@ -2405,10 +2410,14 @@ public:
             st_t1 = sp_now();
         } else {
         // 2. Root-PLD-First (n >= 3) -> skips DSpark draft (0.005 ms!) on long exact suffix matches; else lean DSpark + leaf PLD graft!
-        const int eff_beam  = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_BEAM")) ? opt5060_sp.c1_beam : spec_cfg_.beam;
-        max_nodes = std::min(opt5060_sp.core_graph ? opt5060_sp.c1_max_nodes : 12, runner_->tree_cap);
-        const float eff_cost = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_COST")) ? opt5060_sp.c1_spec_cost : spec_cfg_.cost;
+        const bool spilled_pcie = !opt5060_sp.core_graph && (model_.n_host_experts > 0 && model_.hybrid.pcie_decode_enabled());
+        int eff_beam  = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_BEAM")) ? opt5060_sp.c1_beam : spec_cfg_.beam;
+        max_nodes = std::min(opt5060_sp.core_graph ? opt5060_sp.c1_max_nodes : (spilled_pcie ? 6 : 12), runner_->tree_cap);
+        float eff_cost = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_COST")) ? opt5060_sp.c1_spec_cost : (spilled_pcie ? 9.0f : spec_cfg_.cost);
         const float eff_plain = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_PLAIN")) ? opt5060_sp.c1_spec_plain : spec_cfg_.plain;
+        if (const char* eb = std::getenv("STRATA_INK_DSPARK_BEAM")) eff_beam = std::clamp(std::atoi(eb), 1, 4);
+        if (const char* em = std::getenv("STRATA_INK_DSPARK_MAX_NODES")) max_nodes = std::clamp(std::atoi(em), 2, runner_->tree_cap);
+        if (const char* er = std::getenv("STRATA_INK_DSPARK_MOE_RATIO")) eff_cost = std::max(0.0f, std::strtof(er, nullptr));
         bool used_root_pld = false;
         const bool df2_long = dspark_->df2 && dspark_->df2_plain_ctx(anchor_pos);   // DFlash 2 on a small card at long context: plain steps
         if (opt5060_sp.pld && !slot0_hist_.empty() && !df2_long) {
@@ -2902,6 +2911,236 @@ public:
         return true;
     }
 
+    bool export_slot(int slot, int n_tokens, InkSlotSnapshot& out, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        if (!d_sconv_snap_) { err = "session snapshots unsupported in layer-split mode"; return false; }
+        if (runner_->kv_dtype != strata::ink::InkKvDtype::FP8 && runner_->kv_dtype != strata::ink::InkKvDtype::FP16) {
+            err = "unsupported KV dtype for snapshot"; return false;
+        }
+        if (slot < 0 || slot >= max_slots_) { err = "invalid slot"; return false; }
+        if (n_tokens <= 0 || n_tokens > runner_->max_ctx) { err = "n_tokens out of range"; return false; }
+        INK_CK(cudaStreamSynchronize(runner_->st));
+
+        const bool is_fp8 = (runner_->kv_dtype == strata::ink::InkKvDtype::FP8);
+        const int swa_cap = runner_->swa_ring;
+        const int swa_len = std::min(n_tokens, std::min(swa_cap, strata::ink::kInkSwaWin));
+        const int swa_start = n_tokens - swa_len;
+
+        const size_t sconv_bytes = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh * sizeof(float);
+        const size_t kv_elem_bytes = is_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        const size_t kv_pos_bytes = (size_t)strata::ink::kInkKVHeads * strata::ink::kInkHeadDim * kv_elem_bytes;
+        const size_t sc_pos_bytes = is_fp8 ? ((size_t)strata::ink::kInkKVHeads * sizeof(float)) : 0;
+
+        size_t total_payload = sconv_bytes;
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const int len = runner_->kv_desc[v].is_swa ? swa_len : n_tokens;
+            total_payload += 2 * (size_t)len * (kv_pos_bytes + sc_pos_bytes);
+        }
+
+        out.n_tokens = n_tokens;
+        out.kv_is_fp8 = is_fp8 ? 1 : 0;
+        out.swa_len = swa_len;
+        out.swa_start = swa_start;
+        out.payload.resize(total_payload);
+        uint8_t* dst = out.payload.data();
+
+        // 1. Copy 48 ShortConv4 slot histories via existing slot-copy kernel -> d_sconv_snap_ -> host
+        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, true);
+        INK_CK(cudaMemcpyAsync(dst, d_sconv_snap_, sconv_bytes, cudaMemcpyDeviceToHost, runner_->st));
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        dst += sconv_bytes;
+
+        // 2. Copy all 48 visits (8 Global tiered VRAM+Host, 40 SWA circular ring)
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const auto& kv = runner_->kv_desc[v];
+            if (!kv.is_swa) {
+                const int vn = std::min(n_tokens, kv.dev_cap);
+                const int hn = std::max(0, n_tokens - kv.dev_cap);
+                const size_t v_slot_off = (size_t)slot * kv.dev_cap;
+                const size_t h_slot_off = (size_t)slot * kv.host_cap;
+                // K then V
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    if (vn > 0) {
+                        const uint8_t* vptr = is_fp8
+                            ? (const uint8_t*)(is_v ? kv.v_f8 : kv.k_f8)
+                            : (const uint8_t*)(is_v ? kv.v_f16 : kv.k_f16);
+                        INK_CK(cudaMemcpy(dst, vptr + v_slot_off * kv_pos_bytes, (size_t)vn * kv_pos_bytes, cudaMemcpyDeviceToHost));
+                        dst += (size_t)vn * kv_pos_bytes;
+                    }
+                    if (hn > 0) {
+                        const uint8_t* hptr = (const uint8_t*)(is_v ? runner_->host_kv_raw_v[v] : runner_->host_kv_raw_k[v]);
+                        std::memcpy(dst, hptr + h_slot_off * kv_pos_bytes, (size_t)hn * kv_pos_bytes);
+                        dst += (size_t)hn * kv_pos_bytes;
+                    }
+                    if (is_fp8) {
+                        if (vn > 0) {
+                            const uint8_t* vsptr = (const uint8_t*)(is_v ? kv.v_sc : kv.k_sc);
+                            INK_CK(cudaMemcpy(dst, vsptr + v_slot_off * sc_pos_bytes, (size_t)vn * sc_pos_bytes, cudaMemcpyDeviceToHost));
+                            dst += (size_t)vn * sc_pos_bytes;
+                        }
+                        if (hn > 0) {
+                            const uint8_t* hsptr = (const uint8_t*)(is_v ? runner_->host_kv_raw_vsc[v] : runner_->host_kv_raw_ksc[v]);
+                            std::memcpy(dst, hsptr + h_slot_off * sc_pos_bytes, (size_t)hn * sc_pos_bytes);
+                            dst += (size_t)hn * sc_pos_bytes;
+                        }
+                    }
+                }
+            } else if (swa_len > 0) {
+                const int ring_pos = swa_start % kv.cap_pos;
+                const int first = std::min(swa_len, kv.cap_pos - ring_pos);
+                const int second = swa_len - first;
+                const size_t slot_off = (size_t)slot * kv.dev_cap;
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    const uint8_t* vptr = is_fp8
+                        ? (const uint8_t*)(is_v ? kv.v_f8 : kv.k_f8)
+                        : (const uint8_t*)(is_v ? kv.v_f16 : kv.k_f16);
+                    INK_CK(cudaMemcpy(dst, vptr + (slot_off + ring_pos) * kv_pos_bytes, (size_t)first * kv_pos_bytes, cudaMemcpyDeviceToHost));
+                    dst += (size_t)first * kv_pos_bytes;
+                    if (second > 0) {
+                        INK_CK(cudaMemcpy(dst, vptr + slot_off * kv_pos_bytes, (size_t)second * kv_pos_bytes, cudaMemcpyDeviceToHost));
+                        dst += (size_t)second * kv_pos_bytes;
+                    }
+                    if (is_fp8) {
+                        const uint8_t* vsptr = (const uint8_t*)(is_v ? kv.v_sc : kv.k_sc);
+                        INK_CK(cudaMemcpy(dst, vsptr + (slot_off + ring_pos) * sc_pos_bytes, (size_t)first * sc_pos_bytes, cudaMemcpyDeviceToHost));
+                        dst += (size_t)first * sc_pos_bytes;
+                        if (second > 0) {
+                            INK_CK(cudaMemcpy(dst, vsptr + slot_off * sc_pos_bytes, (size_t)second * sc_pos_bytes, cudaMemcpyDeviceToHost));
+                            dst += (size_t)second * sc_pos_bytes;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    bool import_slot(int slot, const InkSlotSnapshot& in, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        if (!d_sconv_snap_) { err = "session snapshots unsupported in layer-split mode"; return false; }
+        if (runner_->kv_dtype != strata::ink::InkKvDtype::FP8 && runner_->kv_dtype != strata::ink::InkKvDtype::FP16) {
+            err = "unsupported KV dtype for snapshot"; return false;
+        }
+        if (slot < 0 || slot >= max_slots_) { err = "invalid slot"; return false; }
+        const bool is_fp8 = (runner_->kv_dtype == strata::ink::InkKvDtype::FP8);
+        if ((in.kv_is_fp8 != 0) != is_fp8) { err = "KV dtype mismatch"; return false; }
+        if (in.n_tokens <= 0 || in.n_tokens > runner_->max_ctx) { err = "n_tokens out of range"; return false; }
+        if (in.swa_len < 0 || in.swa_len > runner_->swa_ring || in.swa_start < 0 || in.swa_start + in.swa_len != in.n_tokens) {
+            err = "invalid SWA range in snapshot";
+            return false;
+        }
+        if (!runner_->ensure_global_kv_cap(in.n_tokens)) {
+            err = "failed to grow global KV cache for snapshot";
+            return false;
+        }
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const auto& kv = runner_->kv_desc[v];
+            if (!kv.is_swa && in.n_tokens > kv.dev_cap) {
+                if (in.n_tokens > kv.dev_cap + kv.host_cap || !runner_->host_kv_raw_k[v] || !runner_->host_kv_raw_v[v]) {
+                    err = "global KV capacity insufficient for snapshot";
+                    return false;
+                }
+            }
+        }
+        INK_CK(cudaStreamSynchronize(runner_->st));
+
+        const size_t sconv_bytes = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh * sizeof(float);
+        const size_t kv_elem_bytes = is_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        const size_t kv_pos_bytes = (size_t)strata::ink::kInkKVHeads * strata::ink::kInkHeadDim * kv_elem_bytes;
+        const size_t sc_pos_bytes = is_fp8 ? ((size_t)strata::ink::kInkKVHeads * sizeof(float)) : 0;
+
+        size_t expect_payload = sconv_bytes;
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const int len = runner_->kv_desc[v].is_swa ? in.swa_len : in.n_tokens;
+            expect_payload += 2 * (size_t)len * (kv_pos_bytes + sc_pos_bytes);
+        }
+        if (in.payload.size() != expect_payload) {
+            err = "snapshot payload size mismatch";
+            return false;
+        }
+
+        const uint8_t* src = in.payload.data();
+
+        // 1. Restore 48 ShortConv4 slot histories
+        INK_CK(cudaMemcpyAsync(d_sconv_snap_, src, sconv_bytes, cudaMemcpyHostToDevice, runner_->st));
+        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, false);
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        src += sconv_bytes;
+
+        // 2. Restore all 48 visits
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const auto& kv = runner_->kv_desc[v];
+            if (!kv.is_swa) {
+                const int vn = std::min(in.n_tokens, kv.dev_cap);
+                const int hn = std::max(0, in.n_tokens - kv.dev_cap);
+                const size_t v_slot_off = (size_t)slot * kv.dev_cap;
+                const size_t h_slot_off = (size_t)slot * kv.host_cap;
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    if (vn > 0) {
+                        uint8_t* vptr = is_fp8
+                            ? (uint8_t*)(is_v ? kv.v_f8 : kv.k_f8)
+                            : (uint8_t*)(is_v ? kv.v_f16 : kv.k_f16);
+                        INK_CK(cudaMemcpy(vptr + v_slot_off * kv_pos_bytes, src, (size_t)vn * kv_pos_bytes, cudaMemcpyHostToDevice));
+                        src += (size_t)vn * kv_pos_bytes;
+                    }
+                    if (hn > 0) {
+                        uint8_t* hptr = (uint8_t*)(is_v ? runner_->host_kv_raw_v[v] : runner_->host_kv_raw_k[v]);
+                        std::memcpy(hptr + h_slot_off * kv_pos_bytes, src, (size_t)hn * kv_pos_bytes);
+                        src += (size_t)hn * kv_pos_bytes;
+                    }
+                    if (is_fp8) {
+                        if (vn > 0) {
+                            uint8_t* vsptr = (uint8_t*)(is_v ? kv.v_sc : kv.k_sc);
+                            INK_CK(cudaMemcpy(vsptr + v_slot_off * sc_pos_bytes, src, (size_t)vn * sc_pos_bytes, cudaMemcpyHostToDevice));
+                            src += (size_t)vn * sc_pos_bytes;
+                        }
+                        if (hn > 0) {
+                            uint8_t* hsptr = (uint8_t*)(is_v ? runner_->host_kv_raw_vsc[v] : runner_->host_kv_raw_ksc[v]);
+                            std::memcpy(hsptr + h_slot_off * sc_pos_bytes, src, (size_t)hn * sc_pos_bytes);
+                            src += (size_t)hn * sc_pos_bytes;
+                        }
+                    }
+                }
+            } else if (in.swa_len > 0) {
+                const int ring_pos = in.swa_start % kv.cap_pos;
+                const int first = std::min(in.swa_len, kv.cap_pos - ring_pos);
+                const int second = in.swa_len - first;
+                const size_t slot_off = (size_t)slot * kv.dev_cap;
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    uint8_t* vptr = is_fp8
+                        ? (uint8_t*)(is_v ? kv.v_f8 : kv.k_f8)
+                        : (uint8_t*)(is_v ? kv.v_f16 : kv.k_f16);
+                    INK_CK(cudaMemcpy(vptr + (slot_off + ring_pos) * kv_pos_bytes, src, (size_t)first * kv_pos_bytes, cudaMemcpyHostToDevice));
+                    src += (size_t)first * kv_pos_bytes;
+                    if (second > 0) {
+                        INK_CK(cudaMemcpy(vptr + slot_off * kv_pos_bytes, src, (size_t)second * kv_pos_bytes, cudaMemcpyHostToDevice));
+                        src += (size_t)second * kv_pos_bytes;
+                    }
+                    if (is_fp8) {
+                        uint8_t* vsptr = (uint8_t*)(is_v ? kv.v_sc : kv.k_sc);
+                        INK_CK(cudaMemcpy(vsptr + (slot_off + ring_pos) * sc_pos_bytes, src, (size_t)first * sc_pos_bytes, cudaMemcpyHostToDevice));
+                        src += (size_t)first * sc_pos_bytes;
+                        if (second > 0) {
+                            INK_CK(cudaMemcpy(vsptr + slot_off * sc_pos_bytes, src, (size_t)second * sc_pos_bytes, cudaMemcpyHostToDevice));
+                            src += (size_t)second * sc_pos_bytes;
+                        }
+                    }
+                }
+            }
+        }
+        // Reset DSpark tap state (taps are not serialized; DSpark resumes cleanly once new taps arrive)
+        tree_snap_ready_ = false;
+        if (slot == 0) { dspark_slot_ = -1; prompt_snap_len_ = -1; }
+        return true;
+    }
+
+    int swa_slack() const noexcept override {
+        if (!runner_) return 0;
+        return std::max(0, runner_->swa_ring - strata::ink::kInkSwaWin);
+    }
+
 private:
     void ensure_pinned_logits(int nw, int V) {
         if (nw <= h_logits_cap_ && h_logits_pin_) return;
@@ -2916,6 +3155,8 @@ private:
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }
         if (runner_) { runner_->free_all(); runner_.reset(); }
         if (d_sconv_snap_) { cudaFree(d_sconv_snap_); d_sconv_snap_ = nullptr; }
+        if (d_sconv_prompt_snap_) { cudaFree(d_sconv_prompt_snap_); d_sconv_prompt_snap_ = nullptr; }
+        prompt_snap_len_ = -1;
         if (d_test_steal_) { cudaFree(d_test_steal_); d_test_steal_ = nullptr; }
         if (d_h_sel_)      { cudaFree(d_h_sel_); d_h_sel_ = nullptr; }
         if (d_sel_idx_)    { cudaFree(d_sel_idx_); d_sel_idx_ = nullptr; }
@@ -3022,6 +3263,8 @@ private:
     std::unique_ptr<strata::ink::InkDSpark> dspark_;
     std::unique_ptr<strata::ink::rtx5090::Rtx5090BatchedSpec> bspec_;
     float* d_sconv_snap_ = nullptr;
+    float* d_sconv_prompt_snap_ = nullptr;
+    int prompt_snap_len_ = -1;
     void* d_test_steal_ = nullptr;   // STRATA_INK_TEST_STEAL_MIB test hook
     float* d_h_sel_ = nullptr;
     int32_t* d_sel_idx_ = nullptr;
