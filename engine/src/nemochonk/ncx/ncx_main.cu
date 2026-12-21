@@ -2355,7 +2355,7 @@ void Engine::setup_experts() {
                     pinned.push_back(g);
                 }
                 if (off == 0) break;
-                cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
+                cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped | cudaHostAllocPortable);
                 if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
                 (void)cudaGetLastError();
                 pin = nullptr;
@@ -3542,6 +3542,36 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
         }
     }
+    // 2-GPU prefill cold-expert split: offload ~55% of pinned cold misses to GPU1's independent PCIe link & SMs.
+    if (!decode_like && peer && peer_pool && peer->can_prefill_cold()) {
+        static const double share1 = [] {
+            const char* v = std::getenv("NCX_PEER_PP_SHARE1");
+            return v ? std::max(0.0, std::min(0.85, std::atof(v))) : 0.55;
+        }();
+        std::vector<ncx::PeerColdJob> jobs1;
+        if (share1 > 0.0 && missing.size() >= 8) {
+            size_t tot_pairs = 0;
+            for (int e : missing) tot_pairs += by_e[(size_t)e].size();
+            const size_t target1 = (size_t)(tot_pairs * share1);
+            size_t got1 = 0;
+            std::vector<int> keep0;
+            keep0.reserve(missing.size());
+            jobs1.reserve(missing.size());
+            for (int e : missing) {
+                const int g = base_g + e;
+                if (got1 < target1 && source_home(g) == HOME_PINNED) {
+                    const ncx::Expert& x = pack.experts[(size_t)g];
+                    const auto& pl = by_e[(size_t)e];
+                    jobs1.push_back(ncx::PeerColdJob{e, tier.h_pin + tier.pin_off[(size_t)g], x.bytes, h_tab_meta[(size_t)g], pl.data(), (int)pl.size()});
+                    got1 += pl.size();
+                } else {
+                    keep0.push_back(e);
+                }
+            }
+            missing.swap(keep0);
+        }
+        peer->dispatch_prefill_cold(l.moe_slot, T, CLAMP, jobs1, peer_own1.data() + (size_t)base_g, st);
+    }
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
     // sp-pp-pool: a prefill chunk issues the copies of its first two groups of missing experts BEFORE anything else is launched (they run on the copy engine while the mixer / the resident experts compute)
     const bool pf_pipe = !decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty();
@@ -4221,10 +4251,15 @@ void Engine::forward(const int* ids, int T) {
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
-                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
-                if (peer_defer) { run_moe_pool(l, T, 1); hts(1); }
-                else if (!tier.full) run_moe_pool(l, T);
-                else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                if (T > 8 && peer_pool && !tier.full && peer->can_prefill_cold()) {
+                    peer->dispatch_prefill_begin(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);
+                    run_moe_pool(l, T);
+                } else {
+                    peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
+                    if (peer_defer) { run_moe_pool(l, T, 1); hts(1); }
+                    else if (!tier.full) run_moe_pool(l, T);
+                    else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                }
             } else if (tier.full || direct_pin_ok) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1))

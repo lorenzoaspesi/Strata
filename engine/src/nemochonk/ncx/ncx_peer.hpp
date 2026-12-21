@@ -42,6 +42,15 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap_bytes[2], double targe
 // Fill only the peer by descending prior. The primary keeps its dynamic pool.
 bool peer_plan_pool(const Pack& pack, uint64_t cap1, PeerPlan& out, std::string& err);
 
+struct PeerColdJob {
+    int e = 0;
+    const uint8_t* src = nullptr;
+    uint32_t bytes = 0;
+    ExpDesc meta{};
+    const int* pairs = nullptr;
+    int npairs = 0;
+};
+
 class PeerExperts {
 public:
     ~PeerExperts();
@@ -63,6 +72,12 @@ public:
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
     void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // Prefill 2-GPU cold-expert streaming (--peer-pool, T > 8): dispatch_prefill_begin runs GPU1's resident shard
+    // without copying xs1_.y back yet; dispatch_prefill_cold streams a slice of cold experts from portable pinned RAM
+    // over GPU1's own PCIe link into GPU1's double-buffered scratch pool and then copies the combined xs1_.y back once.
+    bool can_prefill_cold() const { return d_pf_pool1_ != nullptr; }
+    void dispatch_prefill_begin(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    void dispatch_prefill_cold(int moe_slot, int T, float clamp, const std::vector<PeerColdJob>& jobs, const uint8_t* base_own1, cudaStream_t st0);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
@@ -112,6 +127,21 @@ private:
     PeerPlan saved_plan_;
     uint8_t* vision_save_ = nullptr;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    // 2-GPU prefill cold-expert streaming (dev1 scratch pool + copy stream + dev0 per-layer owner mask)
+    static constexpr int kPfRing = 16;
+    int pf_nslots_ = 0, pf_half_ = 0;
+    size_t pf_slot_bytes_ = 0;
+    uint8_t* d_pf_pool1_ = nullptr;
+    cudaStream_t s1c_ = nullptr;
+    cudaEvent_t ev_pf_cp1_[2] = {}, ev_pf_comp1_[2] = {};
+    ExpDesc* d_pf_tab1_[kPfRing] = {};
+    int* d_pf_pairs1_[kPfRing] = {};
+    ExpDesc* h_pf_tab1_[kPfRing] = {};
+    int* h_pf_pairs1_[kPfRing] = {};
+    uint8_t* d_pf_own1_ = nullptr;
+    uint8_t* h_pf_own1_ = nullptr;
+    bool pf_split_active_ = false;
+    bool pf_ring_used_ = false;
 };
 
 }  // namespace ncx
