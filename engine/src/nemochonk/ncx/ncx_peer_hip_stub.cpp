@@ -17,6 +17,11 @@ bool PeerExperts::load_peer_only(const Pack&, const PeerPlan&, std::string& err)
     err = "--peer-pool requires CUDA";
     return false;
 }
+void PeerExperts::suspend_for_vision() {}
+bool PeerExperts::resume_after_vision(const Pack&, std::string& err) {
+    err = "--peer-pool requires CUDA";
+    return false;
+}
 
 PeerExperts::~PeerExperts() {}
 bool PeerExperts::init(const Pack&, int, int, int, bool, std::string& err, bool) {

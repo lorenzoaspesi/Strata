@@ -601,6 +601,7 @@ struct Engine {
     double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
     double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool vision_loaded_gpu = false;  // true once vision weights + cuBLAS handle are already resident on GPU before e.load()
+    std::string vision_swap_pack;  // --vision-mode swap: load vision encoder on demand onto GPU1 (peer) or CPU, 0 VRAM/RAM idle
     bool pp_aliasing = false;        // true during pp_begin() arena sizing/carving (T > 8, shortcut_overlap & pp.early are always false)
     bool want_golden = false;
     bool want_hist = false;
@@ -4731,7 +4732,16 @@ int main(int argc, char** argv) {
         cudaMemGetInfo(&fb, &tb);
         const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
-        if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
+        if (!vision_pack.empty() && vision_mode == "swap" && cmd == "serve") {
+            ncx::Pack vpk;
+            std::string verr;
+            if (!vpk.open(vision_pack, verr) || !vpk.find("vision_encoder.patch_conv.weight")) {
+                std::fprintf(stderr, "vision swap pack invalid: %s\n", verr.empty() ? vision_pack.c_str() : verr.c_str());
+                return 1;
+            }
+            e.vision_swap_pack = vision_pack;
+            std::fprintf(stderr, "[ncx] vision encoder: on-demand swap (0.00 GiB VRAM, 0.00 GiB RAM idle; swaps GPU1 peer shard during image encode)\n");
+        } else if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
             size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;

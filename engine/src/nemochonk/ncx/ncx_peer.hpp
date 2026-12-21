@@ -52,6 +52,8 @@ public:
     size_t peer_free_bytes() const;
     bool load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err);
     bool load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err);
+    void suspend_for_vision();
+    bool resume_after_vision(const Pack& pack, std::string& err);
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
@@ -107,6 +109,8 @@ private:
     cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
     bool merge_recorded_ = false;
     bool inited_ = false;
+    PeerPlan saved_plan_;
+    uint8_t* vision_save_ = nullptr;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
 };
 

@@ -296,6 +296,7 @@ PeerExperts::~PeerExperts() {
     cudaFree(d_sec0_); cudaFree(d_tab0_); cudaFree(d_own1_); cudaFree(d_yp0_);
     if (h_disp_) cudaFreeHost(h_disp_);
     if (h_ret_) cudaFreeHost(h_ret_);
+    if (vision_save_) { std::free(vision_save_); vision_save_ = nullptr; }
     cudaEventDestroy(ev_in_); cudaEventDestroy(ev_yp_); cudaEventDestroy(ev_merge_);
     cudaStreamDestroy(s0c_);
 }
@@ -418,7 +419,78 @@ bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& 
 }
 
 bool PeerExperts::load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err) {
+    saved_plan_ = plan;
     return upload(pack, plan, 1, err);
+}
+
+void PeerExperts::suspend_for_vision() {
+    if (!inited_) return;
+    PCK_FATAL(cudaSetDevice(dev1_));
+    PCK_FATAL(cudaStreamSynchronize(s1_));
+    if (d_sec1_ && shard_bytes_[1] > 0) {
+        // Save GPU1's shard to temporary host RAM (0.7s PCIe D2H vs 15s SSD re-read); freed immediately on resume.
+        vision_save_ = (uint8_t*)std::malloc(shard_bytes_[1]);
+        if (vision_save_) {
+            const size_t CH = 64ull << 20;
+            uint8_t* pin = nullptr;
+            if (cudaMallocHost(&pin, CH) == cudaSuccess) {
+                for (uint64_t off = 0; off < shard_bytes_[1]; off += CH) {
+                    const size_t n = (size_t)std::min<uint64_t>(CH, shard_bytes_[1] - off);
+                    if (cudaMemcpy(pin, d_sec1_ + off, n, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        std::free(vision_save_); vision_save_ = nullptr; break;
+                    }
+                    std::memcpy(vision_save_ + off, pin, n);
+                }
+                cudaFreeHost(pin);
+            } else if (cudaMemcpy(vision_save_, d_sec1_, shard_bytes_[1], cudaMemcpyDeviceToHost) != cudaSuccess) {
+                std::free(vision_save_); vision_save_ = nullptr;
+            }
+        }
+        cudaFree(d_sec1_);
+        d_sec1_ = nullptr;
+    }
+    if (d_tab1_) { cudaFree(d_tab1_); d_tab1_ = nullptr; }
+    PCK_FATAL(cudaSetDevice(dev0_));
+}
+
+bool PeerExperts::resume_after_vision(const Pack& pack, std::string& err) {
+    if (!inited_ || saved_plan_.owner.empty()) { err = "peer: no saved plan to resume"; return false; }
+    if (vision_save_ && shard_bytes_[1] > 0) {
+        PCK(cudaSetDevice(dev1_));
+        PCK(cudaMalloc(&d_sec1_, std::max<uint64_t>(shard_bytes_[1], 256)));
+        const size_t CH = 64ull << 20;
+        uint8_t* pin = nullptr;
+        if (cudaMallocHost(&pin, CH) == cudaSuccess) {
+            for (uint64_t off = 0; off < shard_bytes_[1]; off += CH) {
+                const size_t n = (size_t)std::min<uint64_t>(CH, shard_bytes_[1] - off);
+                std::memcpy(pin, vision_save_ + off, n);
+                PCK(cudaMemcpy(d_sec1_ + off, pin, n, cudaMemcpyHostToDevice));
+            }
+            cudaFreeHost(pin);
+        } else {
+            PCK(cudaMemcpy(d_sec1_, vision_save_, shard_bytes_[1], cudaMemcpyHostToDevice));
+        }
+        std::free(vision_save_);
+        vision_save_ = nullptr;
+        // Rebuild d_tab1_ pointers against the new d_sec1_ base
+        const size_t total = pack.experts.size();
+        std::vector<ExpDesc> tab1(total, ExpDesc{nullptr, 0, 0, 0, 0});
+        uint64_t off = 0;
+        for (size_t g = 0; g < total; ++g) {
+            if (saved_plan_.owner[g] != 1) continue;
+            const Expert& x = pack.experts[g];
+            uint16_t fl = x.flags;
+            if (x.c1 == C_MXFP4) fl &= (uint16_t)~1u;
+            if (x.c2 == C_MXFP4) fl &= (uint16_t)~2u;
+            tab1[g] = ExpDesc{d_sec1_ + off, x.w2off, x.c1, x.c2, fl};
+            off += (x.bytes + 255u) & ~255u;
+        }
+        PCK(cudaMalloc(&d_tab1_, total * sizeof(ExpDesc)));
+        PCK(cudaMemcpy(d_tab1_, tab1.data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));
+        PCK(cudaSetDevice(dev0_));
+        return true;
+    }
+    return upload(pack, saved_plan_, 1, err);
 }
 
 bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err) {
@@ -525,8 +597,10 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
         PCK(cudaMalloc(&d_tab0_, total * sizeof(ExpDesc)));
         PCK(cudaMemcpy(d_tab0_, tab[0].data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));
     }
-    PCK(cudaMalloc(&d_own1_, total));
-    PCK(cudaMemcpy(d_own1_, plan.owner.data(), total, cudaMemcpyHostToDevice));
+    if (!d_own1_) {
+        PCK(cudaMalloc(&d_own1_, total));
+        PCK(cudaMemcpy(d_own1_, plan.owner.data(), total, cudaMemcpyHostToDevice));
+    }
     PCK(cudaSetDevice(dev1_));
     PCK(cudaMalloc(&d_tab1_, total * sizeof(ExpDesc)));
     PCK(cudaMemcpy(d_tab1_, tab[1].data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));

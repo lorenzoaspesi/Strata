@@ -346,10 +346,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
+    const bool has_vis = (vis != nullptr) || !e.vision_swap_pack.empty();
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, has_vis ? 1 : 0, prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -532,7 +533,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         e.img_active = false;
         std::vector<uint64_t> req_img_h, req_img_b;
         if (has_img) {
-            if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+            if (!has_vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             req_img_h.resize(image_paths.size(), 0);
             req_img_b.resize(image_paths.size(), 0);
             for (size_t k = 0; k < image_paths.size(); ++k) {
@@ -577,20 +578,68 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::vector<uint16_t> all;
             size_t total_new = 0;
             bool bad = false;
-            for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
-                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                    std::printf("ERR image_failed %s\n", verr.c_str());
-                    bad = true;
-                    break;
+            if (img_skip < image_paths.size() && !e.vision_swap_pack.empty()) {
+                const double t_sw0 = now_s();
+                const bool swap_gpu = (e.peer != nullptr);
+                if (swap_gpu) e.peer->suspend_for_vision();
+                double t_load = 0, t_enc = 0;
+                {
+                    NcxVision swap_vis;
+                    if (swap_gpu) swap_vis.cuda_device = e.peer->dev1();
+                    std::string verr;
+                    const double tl0 = now_s();
+                    if (!swap_vis.load(e.vision_swap_pack, swap_gpu, verr)) {
+                        std::printf("ERR image_failed %s\n", verr.c_str());
+                        bad = true;
+                    } else {
+                        t_load = (now_s() - tl0) * 1000.0;
+                        const double te0 = now_s();
+                        for (size_t k = img_skip; k < image_paths.size(); ++k) {
+                            std::vector<float> chw;
+                            int ih = 0, iw = 0, gh = 0, gw = 0;
+                            std::vector<uint16_t> emb;
+                            if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !swap_vis.encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                                std::printf("ERR image_failed %s\n", verr.c_str());
+                                bad = true;
+                                break;
+                            }
+                            const int nt = gh * gw;
+                            total_new += (size_t)nt;
+                            all.insert(all.end(), emb.begin(), emb.end());
+                            new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                        }
+                        t_enc = (now_s() - te0) * 1000.0;
+                    }
                 }
-                const int nt = gh * gw;
-                total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
-                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                double t_res = 0;
+                if (swap_gpu) {
+                    const double tr0 = now_s();
+                    std::string rerr;
+                    if (!e.peer->resume_after_vision(e.pack, rerr)) {
+                        std::fprintf(stderr, "[ncx] vision-swap FATAL resume failed: %s\n", rerr.c_str());
+                        std::printf("ERR image_failed %s\n", rerr.c_str());
+                        bad = true;
+                    }
+                    t_res = (now_s() - tr0) * 1000.0;
+                }
+                std::fprintf(stderr, "[ncx] vision-swap (%s): %zu image(s), load %.0fms + encode %.0fms + restore %.0fms = %.0fms\n",
+                             swap_gpu ? "GPU1" : "CPU", image_paths.size() - img_skip, t_load, t_enc, t_res, (now_s() - t_sw0) * 1000.0);
+            } else {
+                for (size_t k = img_skip; k < image_paths.size(); ++k) {
+                    std::vector<float> chw;
+                    int ih = 0, iw = 0, gh = 0, gw = 0;
+                    std::string verr;
+                    std::vector<uint16_t> emb;
+                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                        std::printf("ERR image_failed %s\n", verr.c_str());
+                        bad = true;
+                        break;
+                    }
+                    const int nt = gh * gw;
+                    total_new += (size_t)nt;
+                    all.insert(all.end(), emb.begin(), emb.end());
+                    new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                }
             }
             if (bad) { std::fflush(stdout); continue; }
             size_t n10_tail = 0;

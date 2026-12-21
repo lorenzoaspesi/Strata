@@ -183,7 +183,7 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
         args = _drop(_drop(args, "--vision"), "--vision-mode")
         if isinstance(shard, str) and shard:
             device = str(cfg.get("nemochonk_vision_device") or "").lower()
-            args = [*args, "--vision", shard, *(["--vision-mode", device] if device in ("cpu", "gpu") else [])]
+            args = [*args, "--vision", shard, *(["--vision-mode", device] if device in ("cpu", "gpu", "swap") else [])]
     return args
 
 
