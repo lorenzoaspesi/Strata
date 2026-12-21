@@ -294,6 +294,7 @@ struct Dsa {
     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     void *kc = nullptr, *vc = nullptr;
+    void *h_kc = nullptr, *h_vc = nullptr;  // non-null when --kv-host maps kc/vc in pinned host RAM
     bf16 *ikc = nullptr;
 };
 struct Layer {
@@ -436,6 +437,8 @@ struct Engine {
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
         if (arch_ready) (void)cudaDeviceSynchronize();
+        for (void* p : host_kv_allocs) (void)cudaFreeHost(p);
+        host_kv_allocs.clear();
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -444,6 +447,8 @@ struct Engine {
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    bool kv_host = [] { const char* v = std::getenv("NCX_KV_HOST"); return v && std::atoi(v) != 0; }();
+    std::vector<void*> host_kv_allocs;
     NcKvType kv_type = parse_kv_type();
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
@@ -1288,7 +1293,7 @@ struct Engine {
         if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
+        const double kv_full_bytes = ndsa * (double)max_ctx * (double)((kv_host ? 0 : 2 * kv_rb) + (size_t)IDX_HD * 2);
 #if defined(STRATA_USE_HIP)
         const bool elastic_plan = elastic_kv;
 #else
@@ -1643,7 +1648,21 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                if (kv_elastic) {
+                if (kv_host) {
+                    const size_t kb = (size_t)max_ctx * kv_rb;
+                    CK(cudaHostAlloc(&d.h_kc, kb, cudaHostAllocMapped | cudaHostAllocPortable));
+                    CK(cudaHostAlloc(&d.h_vc, kb, cudaHostAllocMapped | cudaHostAllocPortable));
+                    host_kv_allocs.push_back(d.h_kc);
+                    host_kv_allocs.push_back(d.h_vc);
+                    CK(cudaHostGetDevicePointer(&d.kc, d.h_kc, 0));
+                    CK(cudaHostGetDevicePointer(&d.vc, d.h_vc, 0));
+                    if (kv_elastic) {
+                        d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
+                        if (!d.ikc) { std::fprintf(stderr, "elastic KV: ikc address reservation failed\n"); return false; }
+                    } else {
+                        d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    }
+                } else if (kv_elastic) {
                     d.kc = kv_arena.add(kv_rb);
                     d.vc = kv_arena.add(kv_rb);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
@@ -4621,11 +4640,17 @@ int main(int argc, char** argv) {
     const char* pool_env = std::getenv("NCX_PEER_POOL");
     bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
 #endif
+    bool kv_host_arg = false;
+    std::string kv_type_arg;
     for (int i = arg_start; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
         if (a == "--model" || a == "--info") model = nx();
-        else if (a == "--kv") info_kv = true;
+        else if (a == "--kv") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') kv_type_arg = nx();
+            else info_kv = true;
+        }
+        else if (a == "--kv-host") kv_host_arg = true;
         else if (a == "--ids") ids_s = nx();
         else if (a == "--gen") gen = std::atoi(nx().c_str());
         else if (a == "--prompts") prompts = nx();
@@ -4702,6 +4727,12 @@ int main(int argc, char** argv) {
     Engine e;
     e.taps_dir = taps;
     e.cpu_threads = cpu_experts_arg;
+    if (kv_host_arg) e.kv_host = true;
+    if (!kv_type_arg.empty()) {
+        if (kv_type_arg == "q8" || kv_type_arg == "q8_0" || kv_type_arg == "Q8_0") e.kv_type = NcKvType::Q8_0;
+        else if (kv_type_arg == "q4" || kv_type_arg == "q4_0" || kv_type_arg == "Q4_0") e.kv_type = NcKvType::Q4_0;
+        else if (kv_type_arg == "bf16" || kv_type_arg == "BF16") e.kv_type = NcKvType::BF16;
+    }
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;
     if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
