@@ -317,8 +317,145 @@ static std::string ncx_pct_decode(const std::string& s) {
     return o;
 }
 
+#include <filesystem>
+
+// SSD spill persistence (--conversation-spill-dir / --conversation-spill-mib) for NcxParkedConv.
+struct NcxSpillEntry {
+    std::string path;
+    std::vector<int> toks;
+    std::vector<NcxImgSig> imgs;
+    std::vector<int> ckpt_lens;
+    std::vector<std::vector<NcxImgSig>> ckpt_imgs;
+    size_t file_bytes = 0;
+    uint64_t used = 0;
+};
+
+static constexpr uint64_t kNcxSpillMagic = 0x31564E4F4358434Eull;  // "NCXCONV1"
+
+static bool ncx_write_all(std::FILE* fp, const void* p, size_t n) {
+    return n == 0 || std::fwrite(p, 1, n, fp) == n;
+}
+static bool ncx_read_all(std::FILE* fp, void* p, size_t n) {
+    return n == 0 || std::fread(p, 1, n, fp) == n;
+}
+
+static uint64_t ncx_conv_hash(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(toks.size());
+    for (int t : toks) mix((uint32_t)t);
+    for (const auto& im : imgs) { mix(im.hash); mix(im.bytes); mix((uint32_t)im.n_tokens); }
+    return h;
+}
+
+static bool ncx_spill_write(const std::string& path, int kv_type, const NcxParkedConv& p, size_t& out_bytes) {
+    const std::string tmp = path + ".tmp";
+    std::FILE* fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    bool ok = true;
+    auto wr = [&](const auto& v) { if (ok) ok = ncx_write_all(fp, &v, sizeof(v)); };
+    auto wr_vec = [&](const auto& v) {
+        uint64_t n = v.size();
+        wr(n);
+        if (ok && n) ok = ncx_write_all(fp, v.data(), n * sizeof(v[0]));
+    };
+    const uint64_t magic = kNcxSpillMagic;
+    const int32_t kvt = kv_type, slen = p.saved_len, mm = p.mtp_mpos, mlo = p.mtp_mpos_lo, mrm = p.mtp_ring_max, mw = p.mtp_w;
+    wr(magic); wr(kvt); wr(slen); wr(mm); wr(mlo); wr(mrm); wr(mw);
+    wr_vec(p.toks);
+    wr_vec(p.imgs);
+    const uint64_t nck = p.ckpts.size();
+    wr(nck);
+    for (const auto& c : p.ckpts) {
+        const int32_t clen = (int32_t)c.toks.size();
+        wr(clen);
+        wr_vec(c.imgs);
+    }
+    for (const auto& c : p.ckpts) {
+        const uint8_t mok = c.mtp_ok ? 1u : 0u;
+        wr(mok);
+        wr_vec(c.blob);
+        wr_vec(c.hprev);
+    }
+    wr_vec(p.dsa_kv);
+    wr_vec(p.mtp_ring);
+    if (ok) ok = (std::fflush(fp) == 0);
+    const long pos = std::ftell(fp);
+    std::fclose(fp);
+    if (!ok || pos < 0) { std::remove(tmp.c_str()); return false; }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) { std::remove(tmp.c_str()); return false; }
+    out_bytes = (size_t)pos;
+    return true;
+}
+
+static bool ncx_spill_read(const std::string& path, int want_kv_type, bool header_only, NcxSpillEntry& idx, NcxParkedConv* full) {
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    bool ok = true;
+    auto rd = [&](auto& v) { if (ok) ok = ncx_read_all(fp, &v, sizeof(v)); };
+    auto rd_vec = [&](auto& v, size_t max_n) {
+        uint64_t n = 0;
+        rd(n);
+        if (!ok || n > max_n) { ok = false; return; }
+        v.resize((size_t)n);
+        if (n) ok = ncx_read_all(fp, v.data(), (size_t)n * sizeof(v[0]));
+    };
+    uint64_t magic = 0;
+    int32_t kvt = 0, slen = 0, mm = 0, mlo = 0, mrm = 0, mw = 0;
+    rd(magic); rd(kvt); rd(slen); rd(mm); rd(mlo); rd(mrm); rd(mw);
+    if (!ok || magic != kNcxSpillMagic || kvt != want_kv_type || slen <= 0) { std::fclose(fp); return false; }
+    idx.path = path;
+    rd_vec(idx.toks, 1u << 22);
+    rd_vec(idx.imgs, 4096);
+    uint64_t nck = 0;
+    rd(nck);
+    if (!ok || nck == 0 || nck > 1024 || (int)idx.toks.size() != slen) { std::fclose(fp); return false; }
+    idx.ckpt_lens.resize((size_t)nck);
+    idx.ckpt_imgs.resize((size_t)nck);
+    for (size_t i = 0; i < (size_t)nck; ++i) {
+        int32_t clen = 0;
+        rd(clen);
+        if (!ok || clen < 16 || clen > slen) { std::fclose(fp); return false; }
+        idx.ckpt_lens[i] = clen;
+        rd_vec(idx.ckpt_imgs[i], 4096);
+    }
+    if (!ok) { std::fclose(fp); return false; }
+    if (!header_only && full) {
+        *full = NcxParkedConv{};
+        full->saved_len = slen;
+        full->mtp_mpos = mm;
+        full->mtp_mpos_lo = mlo;
+        full->mtp_ring_max = mrm;
+        full->mtp_w = mw;
+        full->toks = idx.toks;
+        full->imgs = idx.imgs;
+        full->ckpts.resize((size_t)nck);
+        for (size_t i = 0; i < (size_t)nck; ++i) {
+            auto& c = full->ckpts[i];
+            c.toks.assign(idx.toks.begin(), idx.toks.begin() + idx.ckpt_lens[i]);
+            c.imgs = idx.ckpt_imgs[i];
+            uint8_t mok = 0;
+            rd(mok);
+            c.mtp_ok = (mok != 0);
+            rd_vec(c.blob, 1ull << 31);
+            rd_vec(c.hprev, 1u << 20);
+        }
+        rd_vec(full->dsa_kv, 1ull << 34);
+        rd_vec(full->mtp_ring, 1ull << 30);
+    }
+    std::fseek(fp, 0, SEEK_END);
+    const long fsz = std::ftell(fp);
+    std::fclose(fp);
+    if (!ok || fsz <= 0) return false;
+    idx.file_bytes = (size_t)fsz;
+    return true;
+}
+
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
+                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
+                         const std::string& conv_spill_dir = "", int64_t conv_spill_mib = 0) {
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -359,16 +496,38 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
     uint64_t clock = 0;
     const bool conv_on = prefix_cache && conv_cache_mib > 0;
-    if (conv_on) {
+    const bool spill_on = prefix_cache && !conv_spill_dir.empty() && conv_spill_mib > 0;
+    if (conv_on || spill_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
         conv_min_tokens = std::max(16, conv_min_tokens);
+    }
+    if (conv_on) {
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
+    const size_t spill_max_bytes = spill_on ? (size_t)conv_spill_mib * 1048576ull : 0ull;
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
-    size_t parked_bytes = 0;
-    uint64_t park_clock = 0, park_evictions = 0;
+    std::vector<NcxSpillEntry> spilled;
+    size_t parked_bytes = 0, spilled_bytes = 0;
+    uint64_t park_clock = 0, park_evictions = 0, spill_clock = 0;
+    if (spill_on) {
+        std::error_code ec;
+        std::filesystem::create_directories(conv_spill_dir, ec);
+        for (const auto& de : std::filesystem::directory_iterator(conv_spill_dir, ec)) {
+            if (!de.is_regular_file()) continue;
+            const std::string fn = de.path().filename().string();
+            if (fn.rfind("ncx_conv_", 0) != 0 || fn.size() < 14 || fn.substr(fn.size() - 4) != ".bin") continue;
+            NcxSpillEntry se;
+            if (ncx_spill_read(de.path().string(), e.kv_type, true, se, nullptr)) {
+                se.used = ++spill_clock;
+                spilled_bytes += se.file_bytes;
+                spilled.push_back(std::move(se));
+            }
+        }
+        std::fprintf(stderr, "[ncx] serve: SSD conversation spill ON (%s, %lld MiB, %zu saved conversation(s) indexed, %.1f MiB)\n",
+                     conv_spill_dir.c_str(), (long long)conv_spill_mib, spilled.size(), spilled_bytes / 1048576.0);
+    }
     e.reset();
     std::vector<float> row(VOCAB);
     auto prune = [&]() {
@@ -391,8 +550,57 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         return acc == n10;
     };
-    auto park_live = [&](const NcxParkedConv* protect = nullptr) {
-        if (!conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
+    auto spill_save = [&](const NcxParkedConv& p, const std::string& protect_path = "") {
+        if (!spill_on || p.toks.empty()) return;
+        const size_t len = p.toks.size();
+        for (auto& se : spilled) {
+            if (se.toks.size() == len && ncx_lcp(se.toks, p.toks, len) == len &&
+                se.imgs.size() == p.imgs.size() && ncx_imgs_match_live(se.imgs, p.imgs)) {
+                se.used = ++spill_clock;
+                return;
+            }
+        }
+        for (size_t i = 0; i < spilled.size();) {
+            if (spilled[i].path != protect_path && spilled[i].toks.size() < len &&
+                ncx_lcp(spilled[i].toks, p.toks, spilled[i].toks.size()) == spilled[i].toks.size() &&
+                ncx_imgs_match_live(spilled[i].imgs, p.imgs)) {
+                std::remove(spilled[i].path.c_str());
+                spilled_bytes -= spilled[i].file_bytes;
+                spilled.erase(spilled.begin() + (long)i);
+            } else ++i;
+        }
+        char fname[64];
+        std::snprintf(fname, sizeof fname, "ncx_conv_%016llx.bin", (unsigned long long)ncx_conv_hash(p.toks, p.imgs));
+        const std::string fpath = conv_spill_dir + "/" + fname;
+        size_t fbytes = 0;
+        const double ts0 = now_s();
+        if (!ncx_spill_write(fpath, e.kv_type, p, fbytes)) return;
+        while (spilled_bytes + fbytes > spill_max_bytes && !spilled.empty()) {
+            size_t v = spilled.size();
+            for (size_t i = 0; i < spilled.size(); ++i) {
+                if (spilled[i].path == protect_path || spilled[i].path == fpath) continue;
+                if (v == spilled.size() || spilled[i].used < spilled[v].used) v = i;
+            }
+            if (v == spilled.size()) break;
+            std::remove(spilled[v].path.c_str());
+            spilled_bytes -= spilled[v].file_bytes;
+            spilled.erase(spilled.begin() + (long)v);
+        }
+        NcxSpillEntry se;
+        se.path = fpath;
+        se.toks = p.toks;
+        se.imgs = p.imgs;
+        for (const auto& c : p.ckpts) { se.ckpt_lens.push_back((int)c.toks.size()); se.ckpt_imgs.push_back(c.imgs); }
+        se.file_bytes = fbytes;
+        se.used = ++spill_clock;
+        spilled_bytes += fbytes;
+        spilled.push_back(std::move(se));
+        std::fprintf(stderr, "[ncx] conv-cache (SSD): spilled %d tokens (%.1f MiB) in %.1f ms; files=%zu used=%.1f/%lld MiB\n",
+                     (int)len, fbytes / 1048576.0, (now_s() - ts0) * 1000.0, spilled.size(),
+                     spilled_bytes / 1048576.0, (long long)conv_spill_mib);
+    };
+    auto park_live = [&](const NcxParkedConv* protect = nullptr, const std::string& protect_spill = "") {
+        if ((!conv_on && !spill_on) || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
         std::vector<NcxImgSig> cur_imgs;
         if (!imgs_at_pos((size_t)e.pos, cur_imgs)) return;
         const size_t len = (size_t)e.pos;
@@ -400,9 +608,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pp->toks.size() == len && ncx_lcp(pp->toks, live, len) == len &&
                 pp->imgs.size() == cur_imgs.size() && ncx_imgs_match_live(pp->imgs, cur_imgs)) {
                 pp->used = ++park_clock;
+                spill_save(*pp, protect_spill);
                 return;
             }
         }
+        const double tp0 = now_s();
+        std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
+        ncx_park_save(e, *p, live, cur_imgs, cks);
+        spill_save(*p, protect_spill);
+        if (!conv_on) return;
         // Drop any superseded strict-prefix snapshot of the same conversation (never evict `protect`).
         for (size_t i = 0; i < parked.size();) {
             if (parked[i].get() != protect && parked[i]->toks.size() < len &&
@@ -414,7 +628,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 ++i;
             }
         }
-        const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks);
+        const size_t need = p->total_bytes();
         if (need > conv_cache_bytes) return;
         while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
             size_t victim = parked.size();
@@ -427,9 +641,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             parked.erase(parked.begin() + (long)victim);
             ++park_evictions;
         }
-        const double tp0 = now_s();
-        std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
-        ncx_park_save(e, *p, live, cur_imgs, cks);
         p->used = ++park_clock;
         const size_t pb = p->total_bytes();
         const size_t n_ck = p->ckpts.size();
@@ -473,7 +684,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             line = q.cmds.front();
             q.cmds.pop_front();
         }
-        if (line == "QUIT" || line == "EXIT") break;
+        if (line == "QUIT" || line == "EXIT") { park_live(); break; }
         if (line.rfind("GEN ", 0) != 0) continue;
         const uint64_t gen_no = ++gen_seq;
         auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
@@ -529,6 +740,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const NcxCkpt* best = nullptr;
         NcxParkedConv* best_parked = nullptr;
         const NcxCkpt* best_parked_ckpt = nullptr;
+        NcxSpillEntry* best_spill = nullptr;
+        int best_spill_ci = -1;
+        size_t best_spill_pc = 0;
         const bool has_img = !image_paths.empty();
         e.img_active = false;
         std::vector<uint64_t> req_img_h, req_img_b;
@@ -564,6 +778,37 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         }
                     }
                 }
+            }
+            if (spill_on) {
+                for (auto& se : spilled) {
+                    for (size_t ci = 0; ci < se.ckpt_lens.size(); ++ci) {
+                        const size_t pc = (size_t)se.ckpt_lens[ci];
+                        if (pc >= ids.size()) continue;
+                        if (ncx_lcp(se.toks, ids, pc) < pc) continue;
+                        if (!ncx_imgs_prefix_match(se.ckpt_imgs[ci], req_img_h, req_img_b)) continue;
+                        if (pc > best_spill_pc) {
+                            best_spill = &se;
+                            best_spill_ci = (int)ci;
+                            best_spill_pc = pc;
+                        }
+                    }
+                }
+            }
+        }
+        const size_t live_pc = best ? best->toks.size() : 0;
+        const size_t park_pc = best_parked_ckpt ? best_parked_ckpt->toks.size() : 0;
+        const bool use_spill = best_spill && best_spill_pc > live_pc && best_spill_pc > park_pc;
+        std::unique_ptr<NcxParkedConv> spill_loaded;
+        if (use_spill) {
+            NcxSpillEntry dummy;
+            spill_loaded.reset(new NcxParkedConv());
+            if (ncx_spill_read(best_spill->path, e.kv_type, false, dummy, spill_loaded.get()) &&
+                best_spill_ci >= 0 && (size_t)best_spill_ci < spill_loaded->ckpts.size()) {
+                best_spill->used = ++spill_clock;
+                best_parked = spill_loaded.get();
+                best_parked_ckpt = &spill_loaded->ckpts[(size_t)best_spill_ci];
+            } else {
+                spill_loaded.reset();
             }
         }
         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
@@ -660,7 +905,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
-            park_live(best_parked);
+            park_live(best_parked, use_spill && best_spill ? best_spill->path : "");
             if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
@@ -682,11 +927,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
                 cks.erase(cks.begin() + (long)v);
             }
-            std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
-                         reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
+            std::fprintf(stderr, "[ncx] conv-cache (%s): restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
+                         spill_loaded ? "SSD" : "RAM", reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
             std::printf("RESUME %d\n", reused);
         } else if (best) {
-            if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
+            if ((conv_on || spill_on) && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
             if (!best->mtp_ok) mtp_live = false;
             have_prev = true;
             ncx_ckpt_restore(e, *best);
