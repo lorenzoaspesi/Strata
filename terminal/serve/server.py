@@ -6185,9 +6185,18 @@ class Service:
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        disk_cache_view = self.disk_cache.metrics_view() if self.disk_cache is not None else (
+            {"enabled": True, "sessions": parked.get("disk_files", 0),
+             "used_bytes": int(round((parked.get("disk_mib") or 0.0) * 1048576)),
+             "budget_bytes": int(round((parked.get("disk_cap_mib") or 0.0) * 1048576)),
+             "total_tokens": parked.get("last_tokens") or 0,
+             "saves": parked.get("disk_writes", 0), "restores": parked.get("disk_reads", 0),
+             "live_tokens": 0, "live_dirty": False, "live_unsaved_tokens": 0,
+             "last_event": None}
+            if parked.get("disk_on") else None)
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
-                "disk_cache": self.disk_cache.metrics_view() if self.disk_cache is not None else None,
+                "disk_cache": disk_cache_view,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
