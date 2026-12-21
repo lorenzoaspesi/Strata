@@ -738,6 +738,11 @@ class ConvCacheLog:
     INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
     INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
+    # ncx (NemoChonk): host-RAM conversation cache + SSD conversation spill
+    NCX_PARK = re.compile(r"\[ncx\] conv-cache: parked (\d+) tokens .*?slots=(\d+)/\d+ used=([\d.]+)/[\d.]+ MiB evictions=(\d+)")
+    NCX_DISK_ON = re.compile(r"\[ncx\] serve: SSD conversation spill ON \(.*?, (\d+) MiB, (\d+) saved conversation\(s\) indexed, ([\d.]+) MiB\)")
+    NCX_DISK_WRITE = re.compile(r"\[ncx\] conv-cache \(SSD\): spilled (\d+) tokens .*?files=(\d+) used=([\d.]+)/(\d+) MiB")
+    NCX_RESTORE = re.compile(r"\[ncx\] conv-cache \((RAM|SSD)\): restored (\d+) tokens ")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -805,6 +810,36 @@ class ConvCacheLog:
             st["restores"] += 1
             st["last_event"], st["last_tokens"], st["last_at"] = "restored from disk", int(m.group(1)), now
 
+    def _ncx_line(self, line: str, now: float) -> None:
+        st = self.state
+        m = self.NCX_DISK_ON.search(line)
+        if m:
+            st["disk_on"], st["disk_cap_mib"], st["disk_files"], st["disk_mib"] = True, float(m.group(1)), int(m.group(2)), float(m.group(3))
+            return
+        m = self.NCX_DISK_WRITE.search(line)
+        if m:
+            st["disk_on"], st["disk_files"], st["disk_mib"], st["disk_cap_mib"] = True, int(m.group(2)), float(m.group(3)), float(m.group(4))
+            st["disk_writes"] += 1
+            st["parks"] += 1
+            self.after_write = True
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
+            return
+        m = self.NCX_PARK.search(line)
+        if m:
+            st["parked"], st["bytes"], st["evictions"] = int(m.group(2)), int(float(m.group(3)) * 1048576), int(m.group(4))
+            if not self.after_write:
+                st["parks"] += 1
+            self.after_write = False
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
+            return
+        m = self.NCX_RESTORE.search(line)
+        if m:
+            from_ssd = m.group(1) == "SSD"
+            if from_ssd:
+                st["disk_reads"] += 1
+            st["restores"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = ("restored from disk" if from_ssd else "restored"), int(m.group(2)), now
+
     def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
@@ -828,6 +863,9 @@ class ConvCacheLog:
         for line in data[:end].decode("utf-8", "replace").splitlines():
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
+                continue
+            if "[ncx]" in line:
+                self._ncx_line(line, now)
                 continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):

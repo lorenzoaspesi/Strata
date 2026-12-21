@@ -495,10 +495,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         q.cv.notify_all();
     });
     const bool has_vis = (vis != nullptr) || !e.vision_swap_pack.empty();
+    const bool conv_on_info = prefix_cache && conv_cache_mib > 0;
+    const bool spill_on_info = prefix_cache && !conv_spill_dir.empty() && conv_spill_mib > 0;
+    const int info_conv_slots = (conv_on_info || spill_on_info) ? std::max(1, conv_cache_slots) : 0;
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, has_vis ? 1 : 0, prefix_cache ? 1 : 0);
+                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, has_vis ? 1 : 0, prefix_cache ? 1 : 0,
+                conv_on_info ? conv_cache_mib : 0, info_conv_slots);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 

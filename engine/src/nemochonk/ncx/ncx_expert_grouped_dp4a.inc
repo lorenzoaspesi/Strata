@@ -86,7 +86,8 @@ __device__ __forceinline__ void dp4a_rows(Dp4aWork work, const int8_t* x, const 
             const int q = i / 32, k = i % 32;
             int p = pairs[q];
             if constexpr (W1) p = (p / K10) * 2 + (d.flags & 1);
-            const int8_t* src = x + (size_t)p * (2 * COLS) + sb * 256 + k * 8;
+            constexpr size_t stride = (W1 || X16) ? (size_t)(2 * COLS) : (size_t)COLS;
+            const int8_t* src = x + (size_t)p * stride + sb * 256 + k * 8;
             tile.x[0][q][k] = *reinterpret_cast<const int2*>(src);
             if constexpr (X16) tile.x[1][q][k] = *reinterpret_cast<const int2*>(src + COLS);
             if (k < 2) tile.scale[q][k] = scale[p * (W1 ? 8 : 32) + sb * 2 + k];
