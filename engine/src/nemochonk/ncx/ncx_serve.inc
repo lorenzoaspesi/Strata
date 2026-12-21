@@ -519,7 +519,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             const std::string fn = de.path().filename().string();
             if (fn.rfind("ncx_conv_", 0) != 0 || fn.size() < 14 || fn.substr(fn.size() - 4) != ".bin") continue;
             NcxSpillEntry se;
-            if (ncx_spill_read(de.path().string(), e.kv_type, true, se, nullptr)) {
+            if (ncx_spill_read(de.path().string(), (int)e.kv_type, true, se, nullptr)) {
                 se.used = ++spill_clock;
                 spilled_bytes += se.file_bytes;
                 spilled.push_back(std::move(se));
@@ -574,7 +574,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const std::string fpath = conv_spill_dir + "/" + fname;
         size_t fbytes = 0;
         const double ts0 = now_s();
-        if (!ncx_spill_write(fpath, e.kv_type, p, fbytes)) return;
+        if (!ncx_spill_write(fpath, (int)e.kv_type, p, fbytes)) return;
         while (spilled_bytes + fbytes > spill_max_bytes && !spilled.empty()) {
             size_t v = spilled.size();
             for (size_t i = 0; i < spilled.size(); ++i) {
@@ -802,7 +802,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (use_spill) {
             NcxSpillEntry dummy;
             spill_loaded.reset(new NcxParkedConv());
-            if (ncx_spill_read(best_spill->path, e.kv_type, false, dummy, spill_loaded.get()) &&
+            if (ncx_spill_read(best_spill->path, (int)e.kv_type, false, dummy, spill_loaded.get()) &&
                 best_spill_ci >= 0 && (size_t)best_spill_ci < spill_loaded->ckpts.size()) {
                 best_spill->used = ++spill_clock;
                 best_parked = spill_loaded.get();
