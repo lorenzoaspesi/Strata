@@ -740,7 +740,7 @@ class ConvCacheLog:
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
     # ncx (NemoChonk): host-RAM conversation cache + SSD conversation spill
     NCX_PARK = re.compile(r"\[ncx\] conv-cache: parked (\d+) tokens .*?slots=(\d+)/\d+ used=([\d.]+)/[\d.]+ MiB evictions=(\d+)")
-    NCX_DISK_ON = re.compile(r"\[ncx\] serve: SSD conversation spill ON \(.*?, (\d+) MiB, (\d+) saved conversation\(s\) indexed, ([\d.]+) MiB\)")
+    NCX_DISK_ON = re.compile(r"\[ncx\] serve: SSD conversation spill ON \(([^,]+), (\d+) MiB, (\d+) saved conversation\(s\) indexed, ([\d.]+) MiB\)")
     NCX_DISK_WRITE = re.compile(r"\[ncx\] conv-cache \(SSD\): spilled (\d+) tokens .*?files=(\d+) used=([\d.]+)/(\d+) MiB")
     NCX_RESTORE = re.compile(r"\[ncx\] conv-cache \((RAM|SSD)\): restored (\d+) tokens ")
 
@@ -814,7 +814,7 @@ class ConvCacheLog:
         st = self.state
         m = self.NCX_DISK_ON.search(line)
         if m:
-            st["disk_on"], st["disk_cap_mib"], st["disk_files"], st["disk_mib"] = True, float(m.group(1)), int(m.group(2)), float(m.group(3))
+            st["disk_on"], st["disk_dir"], st["disk_cap_mib"], st["disk_files"], st["disk_mib"] = True, m.group(1), float(m.group(2)), int(m.group(3)), float(m.group(4))
             return
         m = self.NCX_DISK_WRITE.search(line)
         if m:
@@ -6185,12 +6185,13 @@ class Service:
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
-        disk_cache_view = self.disk_cache.metrics_view() if self.disk_cache is not None else (
+        disk_cache_view = self.disk_cache.metrics_view() if (self.disk_cache is not None and getattr(self.disk_cache, "enabled", False)) else (
             {"enabled": True, "sessions": parked.get("disk_files", 0),
              "used_bytes": int(round((parked.get("disk_mib") or 0.0) * 1048576)),
              "budget_bytes": int(round((parked.get("disk_cap_mib") or 0.0) * 1048576)),
              "total_tokens": parked.get("last_tokens") or 0,
              "saves": parked.get("disk_writes", 0), "restores": parked.get("disk_reads", 0),
+             "dir": parked.get("disk_dir"),
              "live_tokens": 0, "live_dirty": False, "live_unsaved_tokens": 0,
              "last_event": None}
             if parked.get("disk_on") else None)
