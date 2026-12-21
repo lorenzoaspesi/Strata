@@ -63,8 +63,6 @@ const char* tq_isa_name(TqIsa isa);
 
 /// The 32768 x 4 int16 state table of the fork's types (filled on first use; thread-safe).
 const int16_t* tq_state_table();
-/// Compact 2048 x 2 int16 (8 KiB, L1d-resident) codebook table for TQP5/6/7 (Gyro-L) AVX2 gather.
-const int32_t* tq_state_table_tqp();
 /// The same for the computed codebook of TQK5X / TQK4X (tq_computed.hpp).
 const int16_t* tq_state_table_computed();
 /// The table a type decodes with.
@@ -90,7 +88,6 @@ struct TqAct {
     alignas(64) float d[kTqMaxN / 32];
 };
 void unpack_act(const void* q8_0, int n, TqAct& a);
-void unpack_act_avx2(const void* q8_0, int n, TqAct& a);
 // the per-ISA row kernels (dot products only; `out[t][r]` for rows [r0, r1))
 void tq_rows_scalar(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                     float* const* out, int r0, int r1);

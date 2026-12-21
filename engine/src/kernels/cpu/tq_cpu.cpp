@@ -26,18 +26,9 @@ namespace strata::kernels::cpu {
 namespace {
 
 alignas(64) int16_t g_table[(tq_detail::kTqStateMask + 1) * 4];
-alignas(64) int32_t g_table_tqp[2048];
 alignas(64) int16_t g_table_c[(tq_detail::kTqStateMask + 1) * 4];
 
 void fill_table() {
-    for (uint32_t pt = 0; pt < 2048u; ++pt) {
-        int16_t pair[2];
-        for (int j = 0; j < 2; ++j) {
-            const float v = tq_detail::tq_half_to_float(tq_lut_f16[2 * pt + j]) * 8192.0f;
-            pair[j] = (int16_t) (v < 0.0f ? v - 0.5f : v + 0.5f);
-        }
-        std::memcpy(&g_table_tqp[pt], pair, 4);
-    }
     for (uint32_t s = 0; s <= tq_detail::kTqStateMask; ++s) {
         const uint32_t x = s * 0x9e3779b1u;
         const uint32_t pts[2] = {x >> 21, (x >> 10) & 2047u};   // the hash's two codebook points
@@ -138,11 +129,6 @@ const int16_t* tq_state_table() {
     return g_table;
 }
 
-const int32_t* tq_state_table_tqp() {
-    (void) tq_state_table();
-    return g_table_tqp;
-}
-
 const int16_t* tq_state_table_computed() {
     static std::once_flag once;
     std::call_once(once, fill_table_computed);
@@ -239,17 +225,11 @@ struct ActSet {
     const tq_detail::TqAct* ptr[kTqMaxTokens];
 };
 
-ActSet& unpack_all(TqIsa isa, const void* const* act, int n, int nt) {
+ActSet& unpack_all(const void* const* act, int n, int nt) {
     thread_local std::unique_ptr<ActSet> set;
     if (!set) set.reset(new ActSet);
     for (int t = 0; t < nt; ++t) {
-#if defined(STRATA_TQ_X86)
-        if (isa != TqIsa::scalar) tq_detail::unpack_act_avx2(act[t], n, set->act[t]);
-        else tq_detail::unpack_act(act[t], n, set->act[t]);
-#else
-        (void) isa;
         tq_detail::unpack_act(act[t], n, set->act[t]);
-#endif
         set->ptr[t] = &set->act[t];
     }
     return *set;
@@ -287,7 +267,7 @@ void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n
              float* const* out, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();   // a caller bug: asked for an ISA this CPU does not have
     const int16_t* tab = tq_state_table_for(ggml_type);
-    const ActSet& s = unpack_all(isa, act, n, nt);
+    const ActSet& s = unpack_all(act, n, nt);
     if (ggml_type >= 147 && ggml_type <= 149) {   // Gyro-L pair trellis: the AVX2 pair kernel (scalar is the reference)
         const int kb = tq_kbits(ggml_type);
         rows_pair_on(isa, kb, w, row_bytes, n, s.ptr, nt, out, r0, r1);
@@ -300,7 +280,7 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
                 const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();
     const int16_t* tab = tq_state_table_for(ggml_type);
-    const ActSet& s = unpack_all(isa, act, n, nt);
+    const ActSet& s = unpack_all(act, n, nt);
     thread_local std::vector<float> gbuf, ubuf;
     const size_t nr = (size_t) r1;   // row r of token t at [t * r1 + r]
     if (gbuf.size() < nr * kTqMaxTokens) { gbuf.resize(nr * kTqMaxTokens); ubuf.resize(nr * kTqMaxTokens); }

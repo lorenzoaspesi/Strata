@@ -138,19 +138,18 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
-    /// Number of leading segments to keep for `keep_bytes`: rounded UP by default (never drops below `keep_bytes`),
-    /// or rounded DOWN when `round_down` is true (guarantees `mapped_after <= keep_bytes`, e.g. idle vision drain).
-    static int64_t shrink_keep_segments(const std::vector<int64_t>& seg_sizes, int64_t keep_bytes, bool round_down);
-    /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary, or DOWN when `round_down`
-    /// is true): `slots()` becomes the slots wholly inside what stays.  Waits for the device first.  False with `err`
-    /// when not segmented or a driver call failed.
-    bool shrink(int64_t keep_bytes, std::string& err, bool round_down = false);
+    /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
+    /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
+    /// call failed.
+    bool shrink(int64_t keep_bytes, std::string& err);
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
     bool grow(int64_t want_bytes, std::string& err);
     /// The number of leading slots that fit wholly inside the first `bytes` bytes.
     int64_t slots_within(int64_t bytes) const;
+    /// Exact `slots()` that `shrink(keep_bytes)` would leave (segment-aligned), without mutating the cache.
+    int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 
@@ -285,6 +284,9 @@ private:
     std::vector<int64_t> seg_size_;     ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;           ///< #533: segments [0, mapped_segs_) are backed
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (set_vmm)
+#if defined(_WIN32)
+    std::shared_ptr<class SyclFixedExpertArena> sycl_fixed_arena_;
+#endif
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;

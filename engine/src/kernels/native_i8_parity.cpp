@@ -64,13 +64,10 @@ const char* name_of(int t) {
         case 13: return "Q5_K";
         case 14: return "Q6_K";
         case 7: return "Q5_1";
-        case 144: return "TQ2_T";
-        case 145: return "TQK6";
-        case 146: return "TQK7";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 6 || t == 8 || t == 7 ? 32 : t == 42 ? 64 : (t == 144 || t == 145 || t == 146) ? 128 : 256; }
+int block_values(int t) { return t == 20 || t == 6 || t == 8 || t == 7 ? 32 : t == 42 ? 64 : 256; }
 
 // `rows` rows of `n` values of format t: random bytes (every code is valid for these formats), then a finite fp16 scale in every block
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
@@ -450,10 +447,16 @@ int main() {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
-    // fifth wave: Gyro-M (TQ2_T / TQ2_T) and Gyro-S (TQK6 / TQK7) trellis pairs at Flash-Next shape (2560 / 640)
-    for (const auto& pr : std::vector<std::pair<int, int>>{{144, 144}, {145, 146}}) {
+    // Q4_K as the down format (Ornith-1.5-35B Q4_K_M: Q4_K gate/up with Q4_K down in 20 of 41 layers, Q6_K in the rest), at the Qwen3.6 shape and a small one.
+    // In a q4_lite build these rows run only where q4_opt_lossy() lets Q4_K down through (skipped elsewhere).
+    for (const auto& pr : std::vector<std::pair<int, int>>{{12, 12}, {13, 12}, {14, 12}}) {
         check(pr.first, pr.second, 512, 256, s, rng);
-        check(pr.first, pr.second, 2560, 640, s, rng);
+        check(pr.first, pr.second, 2048, 512, s, rng);
+    }
+    // fifth wave: i-quant downs (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS) at q4_lite shape (n_embd 2048, n_ff 512: GSQ-RCO and UD-IQ3_S pairs)
+    for (const auto& pr : std::vector<std::pair<int, int>>{{16, 16}, {17, 17}, {18, 18}, {21, 21}, {22, 22}, {21, 23}, {19, 16}, {29, 21}}) {
+        check(pr.first, pr.second, 512, 256, s, rng);
+        check(pr.first, pr.second, 2048, 512, s, rng);
     }
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);

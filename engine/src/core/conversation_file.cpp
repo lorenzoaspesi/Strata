@@ -682,7 +682,7 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
-    o.vec(c.gdn); o.vec(c.ple); o.vec(c.tails); o.vec(c.dead); o.vec(c.block_pos);
+    o.vec(ckpt_gdn(c)); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
     o.u64(c.used);
 }
 
@@ -767,6 +767,7 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
+    c.shared_payload.reset();
     return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
@@ -1225,55 +1226,6 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
-    if (deepest) out.push_back(*deepest);
-    return true;
-}
-
-bool session_save_all_checkpoints(const std::vector<ConversationCheckpoint>& chain,
-                                  const std::vector<int32_t>& live_ids,
-                                  const std::vector<ConversationImageKey>& live_imgs,
-                                  const SessionSaveLive& live,
-                                  const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
-                                  std::vector<ConversationCheckpoint>& out, std::string& why) {
-    out.clear();
-    std::vector<const ConversationCheckpoint*> valid;
-    valid.reserve(chain.size());
-    for (const auto& c : chain) {
-        if (!c.stage_parts.empty() || c.ids.empty() || c.ids.size() > live_ids.size()) continue;
-        if (!std::equal(c.ids.begin(), c.ids.end(), live_ids.begin())) continue;
-        size_t img_i = 0;
-        bool imgs_ok = true;
-        for (const auto& key : live_imgs) {
-            if ((uint64_t) key.start >= c.ids.size()) break;
-            if (img_i >= c.imgs.size() || !(c.imgs[img_i++] == key)) {
-                imgs_ok = false;
-                break;
-            }
-        }
-        if (!imgs_ok || img_i != c.imgs.size()) continue;
-        valid.push_back(&c);
-    }
-    if (valid.empty()) {
-        if (admit && !admit(session_save_peak_bytes(nullptr, live), why)) return false;
-        return true;
-    }
-    if (valid.size() > 1) {
-        uint64_t all_peak = session_save_peak_bytes(nullptr, live);
-        for (const auto* cp : valid) all_peak = sat_add(all_peak, sat_mul(2, cp->bytes()));
-        std::string all_why;
-        if (!admit || admit(all_peak, all_why)) {
-            out.reserve(valid.size());
-            for (const auto* cp : valid) out.push_back(*cp);
-            return true;
-        }
-    }
-    // Single valid checkpoint, or host RAM only fits the single deepest valid checkpoint:
-    const ConversationCheckpoint* deepest = nullptr;
-    bool any_pinned = false;
-    for (const auto* cp : valid) any_pinned = any_pinned || cp->pinned;
-    for (const auto* cp : valid)
-        if ((!any_pinned || cp->pinned) && (!deepest || cp->ids.size() > deepest->ids.size())) deepest = cp;
     if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
     if (deepest) out.push_back(*deepest);
     return true;
