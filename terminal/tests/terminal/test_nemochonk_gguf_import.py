@@ -77,6 +77,12 @@ class Import(unittest.TestCase):
         p = self.write("nemochonk-mine.gguf", make_gguf())
         self.assertEqual(models.plan_import(str(p))["candidate_selection"]["model"], "GGUF")
 
+    def test_gyro_m_fast_name_is_specific_without_becoming_a_download(self):
+        from strata_control import nemochonk_family
+        p = self.write("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", make_gguf())
+        self.assertEqual(nemochonk_family.community_size(p), "Gyro-M-Fast")
+        self.assertNotIn("Gyro-M-Fast", nemochonk_family.COMMUNITY_SIZES)
+
     def test_a_folder_with_the_model_and_its_projector_companions(self):
         self.write("NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf", make_gguf())
         plan = models.plan_import(str(self.dir))

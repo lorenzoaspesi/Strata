@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <filesystem>
 #include <random>
 #include <set>
 #include <vector>
@@ -2954,9 +2955,53 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static std::string nc_test_data_path(const char* name) {
+    return (std::filesystem::path(__FILE__).parent_path() / "test_data" / name).string();
+}
+
+static bool test_gyro_m_fast_apr() {
+    std::string err;
+    NcGgufDir gguf;
+    bool ok = gguf.open(nc_test_data_path("apr-test.gguf"), err);
+    if (!ok) {
+        std::printf("APR fixture open failed: %s\n", err.c_str());
+        return false;
+    }
+    const auto* signs = gguf.get_meta("prism.hadamard.sign_values");
+    ok &= signs && signs->arr_i64.size() == 4864;
+    NcConfig cfg;
+    ok &= parse_nc_config_from_gguf(gguf, cfg, err);
+    ok &= cfg.apr.block == 128;
+    ok &= cfg.apr.signs.at(768).size() == 768;
+    ok &= cfg.apr.signs.at(4096).size() == 4096;
+    ok &= cfg.apr.roles.size() == 40;
+    ok &= cfg.apr.up(3) && cfg.apr.down(3);
+    ok &= !cfg.apr.up(0) && !cfg.apr.down(0);
+    NcGgufDir bad;
+    const bool bad_open = bad.open(nc_test_data_path("unknown-type.gguf"), err);
+    ok &= !bad_open;
+    ok &= err.find("unsupported GGUF dtype 999") != std::string::npos;
+    std::printf("[%s] Gyro-M Fast APR metadata and unknown-type guard: %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_gyro_m_fast_type() {
+    NcQuantType qt = NcQuantType::UNKNOWN;
+    bool ok = nc_qtype_from_gguf(144, qt);
+    ok &= nc_qtype_block_elems(qt) == 128;
+    ok &= nc_qtype_block_bytes(qt) == 34;
+    ok &= nc_qtype_row_bytes(qt, 768) == 204;
+    NcQuantType unknown = NcQuantType::UNKNOWN;
+    ok &= !nc_qtype_from_gguf(999, unknown);
+    std::printf("[%s] Gyro-M Fast GGUF type and geometry: %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
+    ok &= test_gyro_m_fast_type();
+    ok &= test_gyro_m_fast_apr();
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();

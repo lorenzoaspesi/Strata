@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +39,20 @@ struct BlockSpec {
     int gdp_idx = -1;        // 0..31 index into GDP recurrent/conv state pool
     int dsa_idx = -1;        // 0..7  index into DSA KV & indexer-K cache pool
     int moe_idx = -1;        // 0..27 index into MoE expert table
+};
+
+struct NcAprSpec {
+    int block = 0; // 0: no APR/Hadamard rotation
+    std::map<int, std::vector<float>> signs; // input width -> +1/-1 signs
+    std::vector<uint8_t> roles; // per block: bit 0 = up, bit 1 = down
+
+    bool any() const noexcept { return block > 0; }
+    bool up(int64_t layer) const noexcept {
+        return any() && layer >= 0 && layer < static_cast<int64_t>(roles.size()) && (roles[static_cast<size_t>(layer)] & 1u);
+    }
+    bool down(int64_t layer) const noexcept {
+        return any() && layer >= 0 && layer < static_cast<int64_t>(roles.size()) && (roles[static_cast<size_t>(layer)] & 2u);
+    }
 };
 
 struct NcConfig {
@@ -87,6 +103,7 @@ struct NcConfig {
     bool use_load_balancing_bias = true;
     bool router_bias_in_score_space = true; // true: sigmoid(logits)+bias, false: logits+bias
     float clamp_scale = 16.0f;
+    NcAprSpec apr; // optional Agention APR/Hadamard metadata for routed experts
 
     // MTP
     bool has_mtp = true;
@@ -419,6 +436,76 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
 }
 
 
+inline bool parse_apr_config(const NcGgufDir& gguf, int n_blocks, const GgufMetaVal* exp_lens, NcAprSpec& out, std::string& err) {
+    out = NcAprSpec{};
+    const auto* version = gguf.get_meta("prism.hadamard.version");
+    const auto* encoder = gguf.get_meta("agention.encoder");
+    if (!version && !encoder) return true; // no APR metadata: preserve the existing path
+    auto fail = [&](const std::string& message) { err = message; return false; };
+    if (!encoder || encoder->str != "Agention rotor encoder (APR)") return fail("APR metadata has an unsupported agention.encoder");
+    if (!version || version->as_i64(0) != 1) return fail("APR metadata has an unsupported prism.hadamard.version");
+    const auto* state_bits = gguf.get_meta("agention.trellis.state_bits");
+    if (!state_bits || state_bits->as_i64(0) != 15) return fail("APR metadata requires agention.trellis.state_bits=15");
+    const auto* block = gguf.get_meta("prism.hadamard.block_size");
+    if (!block || block->as_i64(0) != 128) return fail("APR metadata requires a 128-value Hadamard block");
+    const auto* transform = gguf.get_meta("prism.hadamard.transform");
+    if (!transform || transform->str != "normalized-sylvester-walsh-hadamard") return fail("APR metadata has an unsupported Hadamard transform");
+    const auto* axis = gguf.get_meta("prism.hadamard.axis");
+    if (!axis || axis->str != "input-last-dimension") return fail("APR metadata has an unsupported Hadamard axis");
+    const auto* mode = gguf.get_meta("prism.hadamard.sign_mode");
+    if (!mode || mode->str != "explicit") return fail("APR metadata requires explicit Hadamard signs");
+    const auto* widths = gguf.get_meta("prism.hadamard.sign_widths");
+    const auto* values = gguf.get_meta("prism.hadamard.sign_values");
+    const auto* names = gguf.get_meta("prism.hadamard.weight_names");
+    if (!widths || !values || !names) return fail("APR metadata is missing sign widths, signs, or weight names");
+    if (widths->arr_i64.size() != 2 || widths->arr_i64[0] != 768 || widths->arr_i64[1] != 4096)
+        return fail("APR metadata requires sign widths [768, 4096]");
+    if (values->arr_i64.size() != 4864) return fail("APR metadata requires exactly 4864 sign values");
+    if (names->arr_str.size() != 56) return fail("APR metadata requires exactly 56 up/down tensor names");
+
+    out.block = 128;
+    out.roles.assign(static_cast<size_t>(n_blocks), 0);
+    size_t offset = 0;
+    for (int width : {768, 4096}) {
+        std::vector<float> signs;
+        signs.reserve(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i, ++offset) {
+            const int64_t value = values->arr_i64[offset];
+            if (value != 1 && value != -1) return fail("APR sign values must be +1 or -1");
+            signs.push_back(value == 1 ? 1.0f : -1.0f);
+        }
+        out.signs[width] = std::move(signs);
+    }
+
+    std::vector<bool> seen_up(static_cast<size_t>(n_blocks), false), seen_down(static_cast<size_t>(n_blocks), false);
+    const std::regex name_re(R"(^blk\.([0-9]+)\.ffn_(up|down)_exps\.weight$)");
+    for (const auto& name : names->arr_str) {
+        std::smatch match;
+        if (!std::regex_match(name, match, name_re)) return fail("APR weight name is not an up/down routed-expert tensor: " + name);
+        int block_index = 0;
+        try {
+            block_index = std::stoi(match[1].str());
+        } catch (...) {
+            return fail("APR weight name has an invalid block number: " + name);
+        }
+        if (block_index < 0 || block_index >= n_blocks) return fail("APR weight name is outside the model blocks: " + name);
+        const bool up = match[2].str() == "up";
+        auto& seen = up ? seen_up : seen_down;
+        if (seen[static_cast<size_t>(block_index)]) return fail("APR metadata has a duplicate up/down tensor: " + name);
+        if (!exp_lens || block_index >= static_cast<int>(exp_lens->arr_i64.size()) || exp_lens->arr_i64[static_cast<size_t>(block_index)] <= 0)
+            return fail("APR weight name does not belong to a MoE block: " + name);
+        seen[static_cast<size_t>(block_index)] = true;
+        out.roles[static_cast<size_t>(block_index)] |= up ? 1u : 2u;
+    }
+    for (int block_index = 0; block_index < n_blocks; ++block_index) {
+        const bool moe = exp_lens && block_index < static_cast<int>(exp_lens->arr_i64.size()) && exp_lens->arr_i64[static_cast<size_t>(block_index)] > 0;
+        const size_t i = static_cast<size_t>(block_index);
+        if (moe && (!seen_up[i] || !seen_down[i])) return fail("APR metadata is missing an up or down tensor for a MoE block");
+        if (!moe && out.roles[i] != 0) return fail("APR metadata rotates a non-MoE block");
+    }
+    return true;
+}
+
 inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std::string& err) {
     cfg = NcConfig();
     cfg.is_gguf = true;
@@ -583,6 +670,7 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
         cfg.blocks.push_back(bs);
     }
 
+    if (!parse_apr_config(gguf, n_blocks, exp_lens, cfg.apr, err)) return false;
     cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
     cfg.has_mtp = cfg.gguf_mtp_block >= 0 ||
         gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");

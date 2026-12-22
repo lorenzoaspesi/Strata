@@ -34,6 +34,7 @@ HF_REVISION = "d3b310494081437ae27c6617e733d733ce43a098"      # the repository r
 ORIGINAL_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 REPO = ORIGINAL_REPO                        # PR #10138's name for the original (BF16 + MXFP4 safetensors) model
 FILE_PREFIX = "NemoChonk-Nano-95B-A7B-"
+GGUF_M_FAST_FILE = "NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf"
 BUILDS = ("Ultra", "Compact")
 DEFAULT_BUILD = "Ultra"
 MODEL_FILES = {"Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata", "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata"}
@@ -740,6 +741,8 @@ def community_size(path) -> str | None:
     import re
     p = Path(str(path))
     name = p.name
+    if name == GGUF_M_FAST_FILE:
+        return "Gyro-M-Fast"
     try:
         if p.is_dir():
             return SAFETENSORS_SIZE if ((p / "params.json").is_file() and (p / "tekken.json").is_file()) else None

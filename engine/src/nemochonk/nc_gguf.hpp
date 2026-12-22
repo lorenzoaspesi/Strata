@@ -38,6 +38,7 @@ enum class NcQuantType : uint8_t {
     S4_K      = 11,  // Strata S4_K (256 elems, 134 B, fwht64)
     S3_K      = 12,  // Strata S3_K (256 elems, 102 B, fwht64)
     S2_K      = 13,  // Strata S2_K (256 elems, 70 B, fwht64)
+    TQ2_T     = 14,  // Agention TQ2_T (128 elems, 34 B, GGUF type 144)
     Q2_K      = 17,  // 256 elems, 84 B
     Q4_0      = 24,  // 32 elems, 18 B
     Q4_1      = 25,  // 32 elems, 20 B
@@ -62,6 +63,7 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 14: out = NcQuantType::Q6_K;      return true;
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
+        case 144: out = NcQuantType::TQ2_T;    return true;
         default: out = NcQuantType::UNKNOWN;   return false;
     }
 }
@@ -87,6 +89,7 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return "S4_K";
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
+        case NcQuantType::TQ2_T:     return "TQ2_T";
         default:                     return "UNKNOWN";
     }
 }
@@ -113,6 +116,7 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::S3_K:
         case NcQuantType::S2_K:
         return 256;
+        case NcQuantType::TQ2_T:     return 128;
         default:                     return 0;
     }
 }
@@ -138,6 +142,7 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return 134;
         case NcQuantType::S3_K:      return 102;
         case NcQuantType::S2_K:      return 70;
+        case NcQuantType::TQ2_T:     return 34;
         default:                     return 0;
     }
 }
@@ -862,10 +867,12 @@ private:
                 err = "truncated GGUF KV entry in " + path;
                 return false;
             }
-            // Keep tokenizer tokens & types in full; skip huge tokenizer.ggml.merges array (532K strings) since Tekken uses vocab rank order!
+            // Keep tokenizer tokens & types and APR sign arrays in full. Other huge arrays stay bounded.
             static const char* const kTokKey = "tokenizer.ggml.tokens";
             static const char* const kTypKey = "tokenizer.ggml.token_type";
-            const bool keep_large = (std::strcmp(key.c_str(), kTokKey) == 0 || std::strcmp(key.c_str(), kTypKey) == 0);
+            static const char* const kSignKey = "prism.hadamard.sign_values";
+            const bool keep_large = (std::strcmp(key.c_str(), kTokKey) == 0 || std::strcmp(key.c_str(), kTypKey) == 0 ||
+                                     std::strcmp(key.c_str(), kSignKey) == 0);
             GgufMetaVal val;
             if (!read_meta_val(ifs, vt, val, keep_large, 0)) {
                 err = "failed parsing GGUF KV value for key " + key + " in " + path;
@@ -913,7 +920,10 @@ private:
                 return false;
             }
             d.info.shard_idx = shard_idx;
-            nc_qtype_from_gguf(d.info.gguf_type, d.info.qtype);
+            if (!nc_qtype_from_gguf(d.info.gguf_type, d.info.qtype)) {
+                err = "unsupported GGUF dtype " + std::to_string(d.info.gguf_type) + " for " + d.name + " in " + path;
+                return false;
+            }
 
             int64_t K = nd >= 1 ? d.info.dims[0] : 1;
             int64_t rows = 1;
