@@ -1,5 +1,14 @@
 # AGENTS.md
 
+Version 0.2.35, engine 0.1.85. The public model families are
+Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
+source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
+
+For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a
+compatible pack that fits the selected model and hardware. ISTA-DASLab is the default recommendation; Gyro is a
+memory-saving fallback and is currently slower. Honor an explicit user choice. This is recommendation policy;
+existing executable defaults may differ, so inspect the plan and choose the family explicitly.
+
 ## General Rules
 
 - **Never use `/tmp`; temporary files go in `.tmp/` or `.cache/`, files needed later go in git.** `/tmp` can be emptied between two messages of the same session (the user may reboot mid-session). Put scratch files (logs, probe output, build dirs) only in the project's `.tmp/` or `.cache/`. Anything needed in the future (for example benchmark or probe source code, scripts, configs) must be tracked in git, not left in `.tmp/`, `.cache/` or `/tmp`.
