@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_cpu_mxfp4.cpp - Baseline-ISA CPU expert coordinator with runtime AVX2 / ARM64 NEON / scalar dispatch + Strata S_K gemm_sk_q8_1.
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_tq_codebook.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -549,6 +550,83 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
     float out = 0.0f;
     nc_kquant_row_multi_tok_cpu(qt, row, ptrs, 1, K, &out);
     return out;
+}
+
+namespace {
+alignas(64) int16_t g_nc_tq2_table[32768 * 4];
+
+void fill_nc_tq2_table() {
+    for (uint32_t state = 0; state <= 0x7fffu; ++state) {
+        const uint32_t x = state * 0x9e3779b1u;
+        const uint32_t points[2] = {x >> 21, (x >> 10) & 2047u};
+        for (int h = 0; h < 2; ++h) {
+            for (int j = 0; j < 2; ++j) {
+                const float value = nc_dq::fp16_to_f32(nc_tq_lut_f16[2 * points[h] + j]) * 8192.0f;
+                g_nc_tq2_table[4 * state + 2 * h + j] = (int16_t)(value < 0.0f ? value - 0.5f : value + 0.5f);
+            }
+        }
+    }
+}
+
+const int16_t* nc_tq2_table_ptr() {
+    static std::once_flag once;
+    std::call_once(once, fill_nc_tq2_table);
+    return g_nc_tq2_table;
+}
+} // namespace
+
+float nc_tq2_t_dot_q8_1_cpu(const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept {
+    if (!row || !act || K <= 0 || (K % 128) != 0) return 0.0f;
+    const int16_t* table = nc_tq2_table_ptr();
+    float result = 0.0f;
+    for (int base = 0; base < K; base += 128) {
+        const uint8_t* block = row + (base / 128) * 34;
+        const float weight_scale = nc_dq::fp16_to_f32(nc_dq::rd_u16(block));
+        const uint8_t* qs = block + 2;
+        for (int group = 0; group < 4; ++group) {
+            const NcCpuActQ8_1& activation = act[group];
+            int32_t sum = 0;
+            for (int step = 0; step < 8; ++step) {
+                const int t = group * 8 + step;
+                const uint32_t state = (((uint32_t)qs[(t + 31) & 31] << 8) | qs[t]) & 0x7fffu;
+                const int16_t* weights = table + 4 * state;
+                for (int j = 0; j < 4; ++j) sum += (int32_t)weights[j] * (int32_t)activation.qs[step * 4 + j];
+            }
+            result += (float)sum * weight_scale * activation.d / 8192.0f;
+        }
+    }
+    return result;
+}
+
+void nc_tq2_t_row_multi_tok_cpu(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
+    if (!row || !act_ptrs || !out_m || cnt <= 0 || K <= 0 || (K % 128) != 0) return;
+    for (int m = 0; m < cnt; ++m) out_m[m] = nc_tq2_t_dot_q8_1_cpu(row, act_ptrs[m], K);
+}
+
+void nc_apr_rotate_f32(float* x, int n, int block, const float* signs) noexcept {
+    if (!x || n <= 0 || block <= 0 || (n % block) != 0 || (block & (block - 1)) != 0) return;
+    const float scale = 1.0f / std::sqrt((float)block);
+    for (int base = 0; base < n; base += block) {
+        float* values = x + base;
+        if (signs) for (int i = 0; i < block; ++i) values[i] *= signs[i];
+        for (int width = 1; width < block; width <<= 1) {
+            for (int i = 0; i < block; i += 2 * width) {
+                for (int j = 0; j < width; ++j) {
+                    const float a = values[i + j], b = values[i + j + width];
+                    values[i + j] = a + b;
+                    values[i + j + width] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < block; ++i) values[i] *= scale;
+    }
+}
+
+void nc_apr_quantize_f32_to_q8_1(const float* x, NcCpuActQ8_1* out, int K, int block, const float* signs) noexcept {
+    if (!x || !out || K <= 0 || block <= 0 || (K % block) != 0 || (block & (block - 1)) != 0) return;
+    std::vector<float> rotated(x, x + K);
+    nc_apr_rotate_f32(rotated.data(), K, block, signs);
+    nc_quant_f32_to_q8_1_cpu(rotated.data(), out, K);
 }
 
 #if defined(__linux__)

@@ -19,6 +19,7 @@ enum class ExpertFmt : uint8_t {
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
     KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    TQ2_T = 5,  // Agention TQ2_T trellis experts (distinct from K-quant)
 };
 
 // 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
@@ -70,6 +71,14 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
+
+float nc_tq2_t_dot_q8_1_cpu(const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
+void nc_tq2_t_row_multi_tok_cpu(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_apr_rotate_f32(float* x, int n, int block, const float* signs) noexcept;
+void nc_apr_quantize_f32_to_q8_1(const float* x, NcCpuActQ8_1* out, int K, int block, const float* signs) noexcept;
+#define NEMOCHONK_HAS_TQ2_T 1
+#define NEMOCHONK_HAS_TQ2_DOT 1
+#define NEMOCHONK_HAS_APR_ROTATE 1
 
 class CpuMxfp4Pool {
 public:

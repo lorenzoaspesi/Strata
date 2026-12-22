@@ -2985,6 +2985,94 @@ static bool test_gyro_m_fast_apr() {
     return ok;
 }
 
+static void nc_test_tq2_reference_block(const uint8_t* block, float* out) {
+    const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(block));
+    const uint8_t* qs = block + 2;
+    for (int t = 0; t < 32; ++t) {
+        const uint32_t state = (((uint32_t)qs[(t + 31) & 31] << 8) | qs[t]) & 0x7fffu;
+        const uint32_t x = state * 0x9e3779b1u;
+        const uint32_t points[2] = {x >> 21, (x >> 10) & 2047u};
+        for (int h = 0; h < 2; ++h) for (int j = 0; j < 2; ++j)
+            out[4 * t + 2 * h + j] = d * nc_dq::fp16_to_f32(nc_tq_lut_f16[2 * points[h] + j]);
+    }
+}
+
+static int16_t nc_test_tq2_rounded_weight(const uint8_t* block, int t, int h, int j) {
+    const uint8_t* qs = block + 2;
+    const uint32_t state = (((uint32_t)qs[(t + 31) & 31] << 8) | qs[t]) & 0x7fffu;
+    const uint32_t x = state * 0x9e3779b1u;
+    const uint32_t points[2] = {x >> 21, (x >> 10) & 2047u};
+    const float value = nc_dq::fp16_to_f32(nc_tq_lut_f16[2 * points[h] + j]) * 8192.0f;
+    return (int16_t)(value < 0.0f ? value - 0.5f : value + 0.5f);
+}
+
+static void nc_test_tq2_reference_rotate(float* x, const float* signs) {
+    constexpr int B = 128;
+    std::vector<float> input(x, x + B), output(B);
+    for (int r = 0; r < B; ++r) {
+        float sum = 0.0f;
+        for (int c = 0; c < B; ++c) {
+            const uint32_t p = __builtin_popcount((unsigned)(r & c));
+            sum += ((p & 1) ? -1.0f : 1.0f) * signs[c] * input[c];
+        }
+        output[r] = sum / std::sqrt((float)B);
+    }
+    std::copy(output.begin(), output.end(), x);
+}
+
+static bool test_gyro_m_fast_tq2_math() {
+    uint8_t block[34];
+    for (int i = 0; i < 34; ++i) block[i] = (uint8_t)(i * 37 + 11);
+    block[0] = 0x00; block[1] = 0x3c;
+    float actual[128], expected[128];
+    nc_dq::dequant_tq2_t_block(block, actual);
+    nc_test_tq2_reference_block(block, expected);
+    bool ok = true;
+    for (int i = 0; i < 128; ++i) ok &= std::fabs(actual[i] - expected[i]) <= 1e-6f;
+
+    NcCpuActQ8_1 act[4]{};
+    for (int group = 0; group < 4; ++group) {
+        act[group].d = 0.5f;
+        for (int i = 0; i < 32; ++i) act[group].qs[i] = (int8_t)(i * 13 - 70);
+    }
+    const float out = nc_tq2_t_dot_q8_1_cpu(block, act, 128);
+    float reference = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        const int16_t weight = nc_test_tq2_rounded_weight(block, i / 4, (i % 4) / 2, i % 2);
+        reference += (float)weight * (float)act[i / 32].qs[i % 32] * act[i / 32].d / 8192.0f;
+    }
+    ok &= std::fabs(out - reference) <= 1e-4f;
+
+    NcCpuActQ8_1 acts[2][4]{};
+    for (int token = 0; token < 2; ++token) for (int group = 0; group < 4; ++group) {
+        acts[token][group].d = token ? 0.25f : 0.5f;
+        for (int i = 0; i < 32; ++i) acts[token][group].qs[i] = (int8_t)(i * 13 - 70);
+    }
+    const NcCpuActQ8_1* ptrs[2] = {&acts[0][0], &acts[1][0]};
+    float outs[2] = {};
+    nc_tq2_t_row_multi_tok_cpu(block, ptrs, 2, 128, outs);
+    float ref1 = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        const int16_t weight = nc_test_tq2_rounded_weight(block, i / 4, (i % 4) / 2, i % 2);
+        ref1 += (float)weight * (float)acts[1][i / 32].qs[i % 32] * acts[1][i / 32].d / 8192.0f;
+    }
+    ok &= std::fabs(outs[0] - reference) <= 1e-4f && std::fabs(outs[1] - ref1) <= 1e-4f;
+
+    float rotated[128], signs[128], reference_rotation[128];
+    for (int i = 0; i < 128; ++i) {
+        rotated[i] = (float)(i * 17 - 500) / 100.0f;
+        signs[i] = (i % 3) ? 1.0f : -1.0f;
+    }
+    std::copy(rotated, rotated + 128, reference_rotation);
+    nc_test_tq2_reference_rotate(reference_rotation, signs);
+    nc_apr_rotate_f32(rotated, 128, 128, signs);
+    for (int i = 0; i < 128; ++i) ok &= std::fabs(rotated[i] - reference_rotation[i]) <= 1e-5f;
+    ok &= static_cast<int>(ExpertFmt::TQ2_T) != static_cast<int>(ExpertFmt::KQUANT);
+    ok &= static_cast<int>(ExpertFmt::TQ2_T) != static_cast<int>(ExpertFmt::S4_K);
+    std::printf("[%s] Gyro-M Fast TQ2_T math: %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_gyro_m_fast_type() {
     NcQuantType qt = NcQuantType::UNKNOWN;
     bool ok = nc_qtype_from_gguf(144, qt);
@@ -3002,6 +3090,7 @@ int main() {
     bool ok = true;
     ok &= test_gyro_m_fast_type();
     ok &= test_gyro_m_fast_apr();
+    ok &= test_gyro_m_fast_tq2_math();
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();

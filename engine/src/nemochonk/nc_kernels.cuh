@@ -176,6 +176,13 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems = 0);
 
+// ---- TQ2_T reference decode, Q8_1 dot, and APR rotation (nc_kquant_kernels.cu) ----
+void nc_tq2_t_dequant_to_f32(const uint8_t* src, float* dst, int64_t total_elems, cudaStream_t stream);
+void nc_tq2_t_row_multi_tok_gpu(const uint8_t* row, const uint8_t* act_img, int cnt, int K,
+                                size_t col_bytes, size_t dsz, float* out_m, cudaStream_t stream);
+void nc_apr_rotate_rows(const float* x, float* y, int64_t rows, int64_t width, int block,
+                        const float* signs, cudaStream_t stream);
+
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,

@@ -1838,4 +1838,102 @@ void nc_kquant_experts_gpu_grouped(
     }
 }
 
+__device__ __forceinline__ float nc_tq2_half(const uint16_t* p) {
+    return __half2float(__ushort_as_half(__ldg(p)));
+}
+
+__device__ __forceinline__ int16_t nc_tq2_round_weight(const uint16_t* p) {
+    const float value = nc_tq2_half(p) * 8192.0f;
+    return (int16_t)(value < 0.0f ? value - 0.5f : value + 0.5f);
+}
+
+__device__ __forceinline__ uint32_t nc_tq2_state(const uint8_t* qs, int t) {
+    return (((uint32_t)qs[(t + 31) & 31] << 8) | qs[t]) & 0x7fffu;
+}
+
+__global__ void nc_tq2_dequant_kernel(const uint8_t* __restrict__ src, float* __restrict__ dst, int64_t total) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint8_t* block = src + (i / 128) * 34;
+    const int t = (int)((i % 128) / 4), r = (int)(i % 4);
+    const uint32_t state = nc_tq2_state(block + 2, t);
+    const uint32_t x = state * 0x9e3779b1u;
+    const uint32_t points[2] = {x >> 21, (x >> 10) & 2047u};
+    const int h = r / 2, j = r % 2;
+    const float d = nc_tq2_half((const uint16_t*)block);
+    dst[i] = d * nc_tq2_half(nc_tq_lut_f16 + 2 * points[h] + j);
+}
+
+__global__ void nc_tq2_dot_kernel(const uint8_t* __restrict__ row, const uint8_t* __restrict__ act_img,
+                                  int cnt, int K, size_t col_bytes, float* __restrict__ out_m) {
+    const int token = blockIdx.x;
+    if (token >= cnt) return;
+    const uint8_t* act = act_img + (size_t)token * col_bytes;
+    const float* act_d = (const float*)(act + K);
+    float result = 0.0f;
+    for (int base = 0; base < K; base += 128) {
+        const uint8_t* block = row + (base / 128) * 34;
+        const float weight_scale = nc_tq2_half((const uint16_t*)block);
+        const uint8_t* qs = block + 2;
+        for (int group = 0; group < 4; ++group) {
+            const uint8_t* activation = act + group * 32;
+            int32_t sum = 0;
+            for (int step = 0; step < 8; ++step) {
+                const int t = group * 8 + step;
+                const uint32_t state = nc_tq2_state(qs, t);
+                const uint32_t x = state * 0x9e3779b1u;
+                const uint32_t points[2] = {x >> 21, (x >> 10) & 2047u};
+                for (int j = 0; j < 4; ++j) {
+                    const int h = j / 2, lane = j % 2;
+                    const int16_t weight = nc_tq2_round_weight(nc_tq_lut_f16 + 2 * points[h] + lane);
+                    sum += (int32_t)weight * (int32_t)activation[step * 4 + j];
+                }
+            }
+            result += (float)sum * weight_scale * act_d[group] / 8192.0f;
+        }
+    }
+    out_m[token] = result;
+}
+
+__global__ void nc_apr_rotate_kernel(const float* __restrict__ x, float* __restrict__ y,
+                                     int64_t width, int block, const float* __restrict__ signs) {
+    const int64_t blocks_per_row = width / block;
+    const int64_t index = blockIdx.x;
+    const int64_t row = index / blocks_per_row, part = index % blocks_per_row;
+    const float* src = x + row * width + part * block;
+    float* dst = y + row * width + part * block;
+    float values[128];
+    for (int i = 0; i < block; ++i) values[i] = src[i] * (signs ? signs[i] : 1.0f);
+    for (int width = 1; width < block; width <<= 1) {
+        for (int i = 0; i < block; i += 2 * width) {
+            for (int j = 0; j < width; ++j) {
+                const float a = values[i + j], b = values[i + j + width];
+                values[i + j] = a + b;
+                values[i + j + width] = a - b;
+            }
+        }
+    }
+    const float scale = 1.0f / sqrtf((float)block);
+    for (int i = 0; i < block; ++i) dst[i] = values[i] * scale;
+}
+
+void nc_tq2_t_dequant_to_f32(const uint8_t* src, float* dst, int64_t total_elems, cudaStream_t stream) {
+    if (!src || !dst || total_elems <= 0 || (total_elems % 128) != 0) return;
+    const int threads = 256, blocks = (int)((total_elems + threads - 1) / threads);
+    nc_tq2_dequant_kernel<<<blocks, threads, 0, stream>>>(src, dst, total_elems);
+}
+
+void nc_tq2_t_row_multi_tok_gpu(const uint8_t* row, const uint8_t* act_img, int cnt, int K,
+                                size_t col_bytes, size_t dsz, float* out_m, cudaStream_t stream) {
+    if (!row || !act_img || !out_m || cnt <= 0 || K <= 0 || (K % 128) != 0 || dsz == 0 || col_bytes < (size_t)K + 2 * dsz) return;
+    nc_tq2_dot_kernel<<<cnt, 1, 0, stream>>>(row, act_img, cnt, K, col_bytes, out_m);
+}
+
+void nc_apr_rotate_rows(const float* x, float* y, int64_t rows, int64_t width, int block,
+                        const float* signs, cudaStream_t stream) {
+    if (!x || !y || rows <= 0 || width <= 0 || block != 128 || (width % block) != 0) return;
+    const int64_t blocks = rows * (width / block);
+    nc_apr_rotate_kernel<<<(unsigned)blocks, 1, 0, stream>>>(x, y, width, block, signs);
+}
+
 }  // namespace strata::nemochonk

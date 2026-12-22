@@ -15,6 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "nc_tq_codebook.hpp"
+
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -388,6 +390,22 @@ inline void dequant_q5_1_block(const uint8_t* p, float* out) noexcept {
         out[i] = d * (float)x + m;
     }
 }
+inline void dequant_tq2_t_block(const uint8_t* b, float* out) noexcept {
+    const float d = fp16_to_f32(rd_u16(b));
+    const uint8_t* qs = b + 2;
+    for (int t = 0; t < 32; ++t) {
+        const uint32_t state = (((uint32_t)qs[(t + 31) & 31] << 8) | qs[t]) & 0x7fffu;
+        const uint32_t x = state * 0x9e3779b1u;
+        const uint32_t points[2] = {x >> 21, (x >> 10) & 2047u};
+        for (int h = 0; h < 2; ++h) {
+            for (int j = 0; j < 2; ++j) {
+                out[4 * t + 2 * h + j] = d * fp16_to_f32(nc_tq_lut_f16[2 * points[h] + j]);
+            }
+        }
+    }
+}
+#define NEMOCHONK_HAS_TQ2_DECODER 1
+
 inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t K) noexcept {
     switch (qt) {
         case NcQuantType::F32:
@@ -431,6 +449,9 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
             return true;
         case NcQuantType::MXFP4_BLK:
             for (int64_t b = 0; b < K / 32; ++b) dequant_mxfp4_blk(src + b * 17, dst + b * 32);
+            return true;
+        case NcQuantType::TQ2_T:
+            for (int64_t b = 0; b < K / 128; ++b) dequant_tq2_t_block(src + b * 34, dst + b * 128);
             return true;
         default:
             return false;
