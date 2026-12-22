@@ -1,14 +1,65 @@
 # AGENTS.md
 
-Version 0.2.35, engine 0.1.85. The public model families are
-Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
-source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
+## General Rules
 
-For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a
-compatible pack that fits the selected model and hardware. ISTA-DASLab is the default recommendation; Gyro is a
-memory-saving fallback and is currently slower. Honor an explicit user choice. This is recommendation policy;
-existing executable defaults may differ, so inspect the plan and choose the family explicitly.
+- **Never use `/tmp`; temporary files go in `.tmp/` or `.cache/`, files needed later go in git.** `/tmp` can be emptied between two messages of the same session (the user may reboot mid-session). Put scratch files (logs, probe output, build dirs) only in the project's `.tmp/` or `.cache/`. Anything needed in the future (for example benchmark or probe source code, scripts, configs) must be tracked in git, not left in `.tmp/`, `.cache/` or `/tmp`.
 
+- **NEVER install Python packages into the system environment.** Always create and use a virtual environment in `.venv`:
+  - Create: `python3 -m venv .venv`
+  - Install: `.venv/bin/pip install <package>`
+  - Run: `.venv/bin/python <script.py>`
+
+- **KISS principle.** Keep it simple. Prefer the simplest solution that works. Avoid over-engineering, unnecessary abstractions, or premature optimization.
+
+- **NEVER scan the drive root (`/`) for files and folders.** Network shares may be mounted under `/`. Always scope searches/globs to the project directory or a specific subdirectory.
+
+- **Subagent review results are not trustworthy at face value.** Subagent reviews often contain severity inflation, already-fixed issues, nitpicking, or hallucinated contradictions. Always manually spot-check every critical/high issue against the actual file before acting; dismiss medium/minor issues unless they would cause incorrect code.
+
+- **Respond in the language the user is writing in.** Never mix languages mid-sentence or switch languages unprompted.
+
+- **Verify daemon liveness and detach process groups (`setsid`).** Plain `nohup ... &` stays in the command's process group and dies when the command exits. Always detach with `setsid` (or `IsDaemon=true`) and verify the process is still alive in a subsequent command.
+
+- **List destructive operations before executing, even with a go-ahead.** For deletions (files/directories), data loss, or any irreversible step, present the exact list of what will be affected and wait for explicit confirmation before running it.
+
+- **Follow the written measurement protocol, or don't publish the numbers.** When the project has a benchmark/measurement protocol (e.g. `docs/BENCHMARKS.md`), every published number must come from committed harness code following that protocol. Never combine two configs into one table row, never compare engines across different endpoints/prompts/timing methods, and never report a crash/restart as a speed.
+
+- **Never run two benchmarks, probes or GPU tests at the same time.** They share the same GPUs, CPU, RAM and PCIe bus, so each one slows the other and both results become garbage. Before starting a measurement, check that no other benchmark, probe or test is running (including background tasks you started); wait for it to finish first. If two did overlap, throw the results away and re-run.
+
+- **Never call a regression or a win from one run per version.** The same build can vary by several percent between launches, so one lucky run makes a fake gap. When the difference is not clearly bigger than one version's own spread (its min–max), run at least 3 alternating launches per version (A, B, A, B, A, B) and compare the medians before acting on it or writing it down.
+
+- **After moving or editing a script, run it once end to end and read its full output.** Never pipe a run through `grep` (or similar) that keeps only the success lines: if the script fails, the error is filtered away and the failure looks like silence. Keep the full output in a log file and filter only for display.
+
+- **When a script stops a process, wait until it has really exited.** Sending a kill signal and sleeping a fixed few seconds is not enough: a big process (GPU worker, database, server) can take much longer to shut down, and the next step then runs alongside it. Poll until the process is gone (with a timeout and a forced kill) AND its resources are back (RAM, VRAM, ports: e.g. pinned memory is returned seconds after the process exits), and only then start the next run.
+
+- **Add every preventable mistake to AGENTS.md, with how to prevent it.** When I make a mistake that could have been avoided and that applies to any kind of project (not just this one), add it as a new rule in AGENTS.md: what went wrong and the concrete step that prevents it (e.g. "never run two probes at the same time"). Do this whether the user pointed it out or I noticed it myself.
+
+- **If a rule seems wrong, unclear or contradictory, warn the user.** The user may have worded it badly. Say which rule, what looks off and how you read it, instead of silently following or ignoring it.
+
+- **Authenticate Hugging Face downloads when a token is available.** If `HF_TOKEN` or `~/.cache/huggingface/token` exists, pass it (`Authorization: Bearer ...` or via `hf` CLI) to avoid download throttling. Do not assume every user has a token; fall back to unauthenticated downloads when none is configured.
+
+## Git & Commit Rules
+
+- **Atomic commits (one job per commit).** Each commit tackles one logical change. If the subject needs the word *"and"*, split it into two commits. Keep refactors/formatting separate from behavior changes or bug fixes.
+
+- **Green commits.** Every commit must build and pass its tests. Never commit broken code to `main` or shared branches.
+
+- **Conventional Commits + imperative mood.** Use `<type>(<scope>): <short command-style title>` (<= 72 chars, no trailing period):
+  - Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `bench`, `chore`.
+  - Subject must complete *"If applied, this commit will `<subject>`"* (e.g. `fix(health): warn on low PCIe MaxReadReq`, not `fixed pcie bug`).
+  - For non-trivial changes, add a blank line and a short body explaining **why** (not *how* — the diff shows how).
+
+- **Inspect before committing (no junk, no secrets).** Stage files explicitly (`git add <specific paths>`), never blanket `git add -A` or `git add .`. Always check `git status` and `git diff --staged` before committing to catch debug leftovers, scratch dirs, `__pycache__/`, raw logs, or secrets/API keys. Untrack accidentally committed gitignored files with `git rm --cached`.
+
+- **Safe branching & immediate push.** Keep `main` always green; work on focused branches (`design/...`, `feat/...`, `fix/...`, `bench/...`). Never force-push `main`; on personal branches after a rebase, use `--force-with-lease`. Push logical commits immediately. Never run file edits in parallel with `git commit` on the same files — sequence edits first, then commit+push.
+- **Squash-merge by default.** When merging a branch into `main`, squash the whole branch into ONE commit (e.g. via GitLab's squash-merge option or `git merge --squash`). Never fast-forward or merge-commit long-lived branches: `main` gets one commit per finished feature/fix, and the intermediate commit history stays on the branch. Ask before merging if the branch is large or mixed.
+
+- **Explain like the user is 5.** Plain words, short sentences, everyday comparisons. No unexplained jargon or acronyms; if a technical term is needed, define it in one simple line the first time.
+
+- **Document every design decision in code comments and comment code thoroughly.** Prefer inline comments right next to the code (over separate `.md` files that drift out of date). Explain *why* the code works the way it does — including trade-offs, hardware limits, and rejected alternatives — so any human or less capable LLM can understand it without guessing.
+
+- **Prevent decision-reversal loops.** Never silently undo or flip a previous engineering decision (for example, disabling a fast kernel path for a tiny synthetic metric difference). Always check existing comments/decisions before changing behavior, and only reverse a recorded decision with measured end-to-end evidence and an updated comment explaining why.
+
+## Project-Specific
 Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
