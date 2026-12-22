@@ -182,6 +182,12 @@ void nc_tq2_t_row_multi_tok_gpu(const uint8_t* row, const uint8_t* act_img, int 
                                 size_t col_bytes, size_t dsz, float* out_m, cudaStream_t stream);
 void nc_apr_rotate_rows(const float* x, float* y, int64_t rows, int64_t width, int block,
                         const float* signs, cudaStream_t stream);
+void nc_tq2_t_experts_gpu_grouped(const __nv_bfloat16* latent_in, int n_tokens,
+                                  const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+                                  const int32_t* d_group_tok_ids, const float* d_group_weights,
+                                  __nv_bfloat16* inter_scratch, uint8_t* latent_act_scratch,
+                                  uint8_t* inter_act_scratch, float* latent_accum,
+                                  int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
 
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,

@@ -3073,6 +3073,40 @@ static bool test_gyro_m_fast_tq2_math() {
     return ok;
 }
 
+static bool test_gyro_m_fast_streaming() {
+    CpuExpertGroup group;
+    group.expert_idx = 3;
+    group.tq2_buffer = std::make_shared<Tq2ExpertBuffer>();
+    group.tq2_buffer->bytes.resize(128);
+    std::weak_ptr<Tq2ExpertBuffer> weak = group.tq2_buffer;
+    group.tq2_buffer.reset();
+    bool ok = weak.expired();
+
+    constexpr int L = 128, I = 128;
+    std::vector<uint8_t> up(I * 34), down(I * 34);
+    for (int row = 0; row < I; ++row) {
+        for (int i = 0; i < 34; ++i) {
+            up[row * 34 + i] = (uint8_t)(i * 37 + row * 11 + 11);
+            down[row * 34 + i] = (uint8_t)(i * 17 + row * 3 + 3);
+        }
+        up[row * 34] = 0x00; up[row * 34 + 1] = 0x3c;
+        down[row * 34] = 0x00; down[row * 34 + 1] = 0x3c;
+    }
+    group.fmt = ExpertFmt::TQ2_T;
+    group.w1_qtype = group.w2_qtype = NcQuantType::TQ2_T;
+    group.w1_packed = up.data();
+    group.w2_packed = down.data();
+    group.count = 1;
+    group.token_idx[0] = 0;
+    group.weight[0] = 1.0f;
+    std::vector<float> latent(L, 0.01f), out(L, 0.0f);
+    CpuMxfp4Pool pool(1);
+    pool.run_groups(&group, 1, latent.data(), out.data(), 1, L, I, 16.0f);
+    for (float value : out) ok &= std::isfinite(value);
+    std::printf("[%s] Gyro-M Fast streaming and ownership: %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_gyro_m_fast_type() {
     NcQuantType qt = NcQuantType::UNKNOWN;
     bool ok = nc_qtype_from_gguf(144, qt);
@@ -3091,6 +3125,7 @@ int main() {
     ok &= test_gyro_m_fast_type();
     ok &= test_gyro_m_fast_apr();
     ok &= test_gyro_m_fast_tq2_math();
+    ok &= test_gyro_m_fast_streaming();
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();

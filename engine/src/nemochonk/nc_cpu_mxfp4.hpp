@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -29,9 +30,16 @@ struct NcCpuActQ8_1 {
     int8_t qs[32];
 };
 
+struct Tq2ExpertBuffer {
+    std::vector<uint8_t> bytes;
+    size_t w1_off = 0, w2_off = 0;
+};
+
 // A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
+    int expert_idx = -1; // GGUF expert index used to fill tq2_buffer on demand
+    std::shared_ptr<Tq2ExpertBuffer> tq2_buffer; // host-only owner; never memcpy'd to a GPU struct
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
     NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
     const uint8_t* w1_packed = nullptr;  // MXFP4 w1, K-quant w1, or S_K w1 bytes

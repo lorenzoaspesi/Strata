@@ -901,6 +901,20 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         }
                     }
                 }
+            } else if (grp.fmt == ExpertFmt::TQ2_T) {
+                const size_t rb = nc_qtype_row_bytes(grp.w1_qtype, H);
+                const size_t kq_per_H = static_cast<size_t>(H >> 5);
+                const NcCpuActQ8_1* act_ptrs[8];
+                for (int m = 0; m < cnt; ++m) {
+                    act_ptrs[m] = kq_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * kq_per_H;
+                }
+                float om[8];
+                for (int r = r0; r < r1; ++r) {
+                    nc_tq2_t_row_multi_tok_cpu(grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
+                    for (int m = 0; m < cnt; ++m) {
+                        inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
+                    }
+                }
             } else if (grp.fmt == ExpertFmt::KQUANT) {
                 const size_t rb = nc_qtype_row_bytes(grp.w1_qtype, H);
                 const size_t kq_per_H = static_cast<size_t>(H >> 5);
@@ -1029,6 +1043,20 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         }
                     }
                 }
+            } else if (grp.fmt == ExpertFmt::TQ2_T) {
+                const size_t rb = nc_qtype_row_bytes(grp.w2_qtype, I);
+                const size_t kq_per_I = static_cast<size_t>(I >> 5);
+                const NcCpuActQ8_1* act_ptrs[8];
+                for (int m = 0; m < cnt; ++m) {
+                    act_ptrs[m] = kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I;
+                }
+                float om[8];
+                for (int r = r0; r < r1; ++r) {
+                    nc_tq2_t_row_multi_tok_cpu(grp.w2_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, I, om);
+                    for (int m = 0; m < cnt; ++m) {
+                        my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
+                    }
+                }
             } else if (grp.fmt == ExpertFmt::KQUANT) {
                 const size_t rb = nc_qtype_row_bytes(grp.w2_qtype, I);
                 const size_t kq_per_I = static_cast<size_t>(I >> 5);
@@ -1103,8 +1131,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     for (int g = 0; g < n_groups; ++g) {
         grp_inter_off_[static_cast<size_t>(g)] = total_toks;
         total_toks += groups[g].count;
-        if (groups[g].fmt == ExpertFmt::KQUANT) has_kq_groups_ = true;
-        else if (groups[g].fmt != ExpertFmt::MXFP4) has_sk_groups_ = true;
+        if (groups[g].fmt == ExpertFmt::KQUANT || groups[g].fmt == ExpertFmt::TQ2_T) has_kq_groups_ = true;
+        else if (groups[g].fmt != ExpertFmt::MXFP4 && groups[g].fmt != ExpertFmt::TQ2_T) has_sk_groups_ = true;
     }
     cur_total_group_toks_ = total_toks;
 

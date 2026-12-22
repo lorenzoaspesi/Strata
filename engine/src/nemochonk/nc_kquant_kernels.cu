@@ -1895,6 +1895,88 @@ __global__ void nc_tq2_dot_kernel(const uint8_t* __restrict__ row, const uint8_t
     out_m[token] = result;
 }
 
+__device__ __forceinline__ float nc_tq2_dot_row(const uint8_t* row, const uint8_t* act, int K) {
+    const float* act_d = (const float*)(act + K);
+    float result = 0.0f;
+    for (int base = 0; base < K; base += 128) {
+        const uint8_t* block = row + (base / 128) * 34;
+        const float weight_scale = nc_tq2_half((const uint16_t*)block);
+        const uint8_t* qs = block + 2;
+        for (int group = 0; group < 4; ++group) {
+            const uint8_t* activation = act + group * 32;
+            int32_t sum = 0;
+            for (int step = 0; step < 8; ++step) {
+                const int t = group * 8 + step;
+                const uint32_t state = nc_tq2_state(qs, t);
+                const uint32_t x = state * 0x9e3779b1u;
+                const uint32_t points[2] = {x >> 21, (x >> 10) & 2047u};
+                for (int j = 0; j < 4; ++j) {
+                    const int h = j / 2, lane = j % 2;
+                    const int16_t weight = nc_tq2_round_weight(nc_tq_lut_f16 + 2 * points[h] + lane);
+                    sum += (int32_t)weight * (int32_t)activation[step * 4 + j];
+                }
+            }
+            result += (float)sum * weight_scale * act_d[group] / 8192.0f;
+        }
+    }
+    return result;
+}
+
+__global__ void nc_tq2_w1_grouped_kernel(const uint8_t* __restrict__ latent_img,
+                                         const GpuExpertGroup* __restrict__ groups,
+                                         const int32_t* __restrict__ group_tok_ids,
+                                         __nv_bfloat16* __restrict__ inter_out,
+                                         int n_groups, int L, int I, size_t l_cs, float clamp_scale) {
+    const int g = blockIdx.y;
+    const int row = blockIdx.x * 32 + threadIdx.x;
+    const int task_slot = threadIdx.y;
+    if (g >= n_groups || row >= I) return;
+    const GpuExpertGroup grp = groups[g];
+    if (task_slot >= grp.count) return;
+    const int task = grp.tok_offset + task_slot;
+    const int token = group_tok_ids ? group_tok_ids[task] : task;
+    const uint8_t* act = latent_img + (size_t)token * l_cs;
+    const float dot = nc_tq2_dot_row(grp.w1_packed + (size_t)row * (L / 128 * 34), act, L);
+    inter_out[(size_t)task * I + row] = kq_f32_to_bf16(kq_clamped_relu2(dot, clamp_scale));
+}
+
+__global__ void nc_tq2_w2_grouped_kernel(const uint8_t* __restrict__ inter_act_img,
+                                         const GpuExpertGroup* __restrict__ groups,
+                                         const int32_t* __restrict__ group_tok_ids,
+                                         const float* __restrict__ group_weights,
+                                         float* __restrict__ latent_accum,
+                                         int n_groups, int L, int I, size_t i_cs) {
+    const int g = blockIdx.y;
+    const int row = blockIdx.x * 8 + threadIdx.x;
+    const int task_slot = threadIdx.y;
+    if (g >= n_groups || row >= L) return;
+    const GpuExpertGroup grp = groups[g];
+    if (task_slot >= grp.count) return;
+    const int task = grp.tok_offset + task_slot;
+    const int token = group_tok_ids ? group_tok_ids[task] : task;
+    const uint8_t* act = inter_act_img + (size_t)token * i_cs;
+    const float dot = nc_tq2_dot_row(grp.w2_packed + (size_t)row * (I / 128 * 34), act, I);
+    latent_accum[(size_t)task * L + row] += dot * group_weights[task];
+}
+
+void nc_tq2_t_experts_gpu_grouped(const __nv_bfloat16* latent_in, int n_tokens,
+                                  const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+                                  const int32_t* d_group_tok_ids, const float* d_group_weights,
+                                  __nv_bfloat16* inter_scratch, uint8_t* latent_act_scratch,
+                                  uint8_t* inter_act_scratch, float* latent_accum,
+                                  int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    if (n_groups <= 0 || total_tasks <= 0) return;
+    if (latent_in != nullptr) nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+    const size_t l_cs = nc_act_img_col_bytes(latent_dim), i_cs = nc_act_img_col_bytes(inter_dim);
+    dim3 g1((inter_dim + 31) / 32, n_groups, 1);
+    nc_tq2_w1_grouped_kernel<<<g1, dim3(32, 8), 0, stream>>>(latent_act_scratch, d_groups, d_group_tok_ids,
+                                                              inter_scratch, n_groups, latent_dim, inter_dim, l_cs, clamp_scale);
+    nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, total_tasks, inter_dim, stream);
+    dim3 g2((latent_dim + 7) / 8, n_groups, 1);
+    nc_tq2_w2_grouped_kernel<<<g2, dim3(8, 8), 0, stream>>>(inter_act_scratch, d_groups, d_group_tok_ids,
+                                                             d_group_weights, latent_accum, n_groups, latent_dim, inter_dim, i_cs);
+}
+
 __global__ void nc_apr_rotate_kernel(const float* __restrict__ x, float* __restrict__ y,
                                      int64_t width, int block, const float* __restrict__ signs) {
     const int64_t blocks_per_row = width / block;
