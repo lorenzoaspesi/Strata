@@ -35,6 +35,8 @@
 
 - **If a rule seems wrong, unclear or contradictory, warn the user.** The user may have worded it badly. Say which rule, what looks off and how you read it, instead of silently following or ignoring it.
 
+- **Use the common Git directory for shared exclude files.** In a linked worktree, `git rev-parse --git-dir` may point to `.git/worktrees/<name>` without `info/`; use `git rev-parse --git-common-dir` for `info/exclude`, or leave scratch files untracked and stage paths explicitly.
+
 - **Authenticate Hugging Face downloads when a token is available.** If `HF_TOKEN` or `~/.cache/huggingface/token` exists, pass it (`Authorization: Bearer ...` or via `hf` CLI) to avoid download throttling. Do not assume every user has a token; fall back to unauthenticated downloads when none is configured.
 
 ## Git & Commit Rules
